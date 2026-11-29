@@ -1,0 +1,3140 @@
+diff --git a/.github/workflows/build-extension.yml b/.github/workflows/build-extension.yml
+new file mode 100644
+index 0000000..d81945f
+--- /dev/null
++++ b/.github/workflows/build-extension.yml
+@@ -0,0 +1,51 @@
++# SPDX-FileCopyrightText: GSConnect Developers https://github.com/GSConnect
++#
++# SPDX-License-Identifier: GPL-2.0-or-later
++
++# Builds the GSConnect GNOME Shell extension (with the audiostream/micstream
++# patches) into an installable zip.
++#
++#   - every push / PR / manual run  -> zip is uploaded as a workflow artifact
++#
++# To publish the zip, run the "Release" workflow by hand once all workflows
++# have finished (see release.yml).
++
++name: Build extension
++
++on:
++  push:
++    branches: [main]
++    tags: ['v*']
++  pull_request:
++  workflow_dispatch:
++
++jobs:
++  build:
++    runs-on: ubuntu-latest
++    timeout-minutes: 20
++    steps:
++      - uses: actions/checkout@v6
++
++      - name: Install build dependencies
++        run: |
++          sudo apt-get update
++          sudo apt-get install -y --no-install-recommends \
++            meson ninja-build gettext zip pkg-config desktop-file-utils \
++            libglib2.0-dev libglib2.0-bin libglib2.0-dev-bin libgtk-4-bin
++
++      - name: Configure
++        run: |
++          meson setup --prefix=/usr \
++                      --libdir=lib/ \
++                      -Dgnome_shell_libdir=/usr/lib64/ \
++                      _build
++
++      - name: Build extension zip
++        run: ninja -C _build make-zip
++
++      - name: Upload extension zip
++        uses: actions/upload-artifact@v5
++        with:
++          name: gsconnect-audiostream-extension
++          path: _build/gsconnect@andyholmes.github.io.zip
++          if-no-files-found: error
+diff --git a/.github/workflows/release.yml b/.github/workflows/release.yml
+new file mode 100644
+index 0000000..4cad10e
+--- /dev/null
++++ b/.github/workflows/release.yml
+@@ -0,0 +1,89 @@
++# SPDX-FileCopyrightText: GSConnect Developers https://github.com/GSConnect
++#
++# SPDX-License-Identifier: GPL-2.0-or-later
++
++# Adds the extension zip to a new GitHub Release. Run it by hand:
++#
++#   Actions -> Release -> Run workflow
++#
++# It checks the latest commit of the selected branch. If any workflow of that
++# commit is still running or did not succeed, it stops and nothing is
++# released. Otherwise it takes the zip built by "Build extension", creates the
++# tag build-YYYYMMDD (build-YYYYMMDD-HHMM if that tag already exists) and
++# attaches the zip to a release for it.
++
++name: Release
++
++on:
++  workflow_dispatch:
++
++permissions:
++  actions: read
++  contents: write
++
++jobs:
++  release:
++    runs-on: ubuntu-latest
++    timeout-minutes: 10
++    env:
++      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
++      GH_REPO: ${{ github.repository }}
++      SHA: ${{ github.sha }}
++    steps:
++      - name: Check that all workflows succeeded
++        id: check
++        run: |
++          runs=$(gh api "repos/$GH_REPO/actions/runs?head_sha=$SHA&per_page=100")
++
++          # Latest run of every workflow for this commit, without this one
++          latest=$(jq --arg self "${{ github.run_id }}" '[.workflow_runs[]
++            | select((.id | tostring) != $self)]
++            | group_by(.workflow_id)
++            | map(max_by(.created_at))' <<< "$runs")
++
++          pending=$(jq -r '[.[] | select(.status != "completed") | .name]
++            | join(", ")' <<< "$latest")
++          failed=$(jq -r '[.[] | select(.status == "completed")
++            | select(.conclusion | IN("success", "skipped", "neutral") | not)
++            | .name] | join(", ")' <<< "$latest")
++
++          if [ -n "$pending" ]; then
++            echo "::error::Still running: $pending. Run this again when they are done."
++            exit 1
++          fi
++
++          if [ -n "$failed" ]; then
++            echo "::error::Did not succeed: $failed"
++            exit 1
++          fi
++
++          build_run=$(jq -r '[.[] | select(.name == "Build extension"
++            and .conclusion == "success")] | first | .id // empty' <<< "$latest")
++
++          if [ -z "$build_run" ]; then
++            echo "::error::No successful 'Build extension' run for $SHA"
++            exit 1
++          fi
++
++          tag="build-$(date -u +%Y%m%d)"
++          if gh api "repos/$GH_REPO/git/ref/tags/$tag" --silent 2>/dev/null; then
++            tag="$tag-$(date -u +%H%M)"
++          fi
++
++          echo "build_run=$build_run" >> "$GITHUB_OUTPUT"
++          echo "tag=$tag" >> "$GITHUB_OUTPUT"
++
++      - name: Download extension zip
++        uses: actions/download-artifact@v5
++        with:
++          name: gsconnect-audiostream-extension
++          run-id: ${{ steps.check.outputs.build_run }}
++          github-token: ${{ secrets.GITHUB_TOKEN }}
++
++      - name: Publish release
++        run: |
++          gh release create "${{ steps.check.outputs.tag }}" \
++            gsconnect@andyholmes.github.io.zip \
++            --target "$SHA" \
++            --title "${{ steps.check.outputs.tag }}" \
++            --generate-notes
+diff --git a/AUDIOSTREAM.md b/AUDIOSTREAM.md
+new file mode 100644
+index 0000000..d254abe
+--- /dev/null
++++ b/AUDIOSTREAM.md
+@@ -0,0 +1,168 @@
++<!--
++SPDX-FileCopyrightText: GSConnect Developers https://github.com/GSConnect
++
++SPDX-License-Identifier: GPL-2.0-or-later
++-->
++
++# Audio streaming extensions
++
++Custom KDE Connect protocol extensions. Stock KDE Connect ignores these packet types.
++Both use the normal KDE Connect payload socket (TLS, ports 1739-1764) with an
++endless payload (`payloadSize = -1`) of raw PCM (signed 16 bit little endian) or Opus, see
++[Codecs](#codecs-pcm-or-opus). PCM is the default.
++
++## On/off switches
++
++Speaker and microphone are two independent switches. Both are **off by default, every time the
++device connects**: nothing streams and no virtual device exists while a switch is off.
++
++| | Computer (GSConnect) | Device (Android) |
++|---|---|---|
++| Speaker | menu: *Play Audio on Phone* / *Stop Audio on Phone* | device page: switch *Play PC audio here* |
++| Microphone | menu: *Use Phone Microphone* / *Stop Phone Microphone* | device page: switch *Use as PC microphone* |
++
++Either side can switch a feature on or off and the other side follows, so both always show the
++real state. A switch turns itself off when its stream ends or the device disconnects. If a request
++is not answered (15 s on the device, 20 s on the computer) the switch goes back off.
++When the computer starts the speaker stream it waits 15 s for the device to connect to the payload
++socket. If it does not, the stream is cancelled, the device is told to stop and the computer keeps
++playing on its normal output.
++
++If the shell crashes or restarts while a switch is on, the virtual device stays behind and its
++module id is lost. GSConnect therefore looks for leftover modules by their sink/source name when the
++device connects and again before it creates a new virtual device, and unloads them.
++
++## Stop when unused (optional)
++
++Two more switches, in the device preferences under *Sharing*, both **off by default**. They are
++independent and each has its own 10 minute countdown:
++
++* *Stop phone microphone if unused for 10 min*: when no app on the computer has recorded from the
++  virtual microphone for 10 minutes, GSConnect does the same as *Stop Phone Microphone* (sends the
++  `stop` request to the device). Any app that records from it resets the countdown. Level meters
++  (the sound settings, volume control) do not count as apps.
++* *Stop phone speaker if unused for 10 min*: when no sound has gone through the streamed output for
++  10 minutes (nothing is playing, or only silence is), GSConnect does the same as *Stop Audio on
++  Phone*. Any sound resets the countdown.
++
++Cost on the computer: nothing runs while a switch is off or its stream is off. For the microphone
++a `pactl subscribe` process waits for recording apps to appear or disappear (no polling). For the
++speaker a second `parec` captures the same source as 16 kHz mono, only to read its level (about
++32 KB/s). A timer only exists while the stream is idle. If the monitoring itself fails, the stream
++is never stopped because of it.
++
++The settings are `auto-stop-mic` (MicStream plugin) and `auto-stop-speaker` (AudioStream plugin).
++
++## Codecs (PCM or Opus)
++
++Speaker and microphone each have a `codec` setting: `pcm` (default, uncompressed, about 1.5 Mbit/s
++for the stereo speaker stream) or `opus` (compressed, 96 kbit/s for the speaker and 32 kbit/s for
++the microphone). They are independent, eg. Opus for the speaker and PCM for the microphone.
++
++* Computer: device preferences under *Sharing*, *Phone speaker codec* and *Phone microphone codec*
++  (settings `codec` of the AudioStream and MicStream plugins).
++* Device: the settings screen of the *Audio stream* plugin (speaker codec) and of the *Phone
++  microphone* plugin (microphone codec).
++* **Both sides keep the setting equal**: change it on one and the other follows, the same as with
++  the on/off switches. The computer asks for the device's value when it connects, so the value on
++  the device wins then. A change made while the device is not connected is replaced by the
++  device's value the next time it connects.
++* The sender encodes, the receiver decodes by the `encoding` field of the stream packet, so a
++  stream always plays, whatever the receiver's own setting is. A change applies to the next
++  stream, not to one that is running.
++
++| Direction | Type | Body |
++|---|---|---|
++| computer <-> device | `kdeconnect.audiostream.codec` | `codec` (`pcm` or `opus`) sets the speaker codec on the other side; `request: true` asks for it |
++| computer <-> device | `kdeconnect.micstream.codec` | the same for the microphone codec |
++
++**Opus on the wire**: `encoding` is `opus`, `sampleRate` is always 48000. There is no container.
++It is the framing of RFC 4571: every 20 ms Opus packet is an RTP packet (version 2, payload type
++96, 48000 Hz clock, no extensions) preceded by its length as a 16 bit big endian number.
++
++* Computer: GStreamer (`gst-launch-1.0`) does the encoding and decoding. For the speaker,
++  `parec` -> `gst-launch-1.0` (`opusenc`, `rtpopuspay`, `rtpstreampay`) -> device. For the
++  microphone, device -> `gst-launch-1.0` (`rtpstreamdepay`, `rtpopusdepay`, `opusdec`) -> the
++  virtual microphone. Nothing else changes, the audio server still gets raw PCM.
++* Device: Android's `MediaCodec`, so no extra library. Decoding (speaker) works on every supported
++  Android version. Encoding (microphone) is only there from Android 10. Echo cancellation happens
++  before encoding.
++* If a side cannot do Opus the stream is PCM and the user is told, the setting is not changed:
++  * computer without GStreamer (or without the opus/rtp plugins) and Opus chosen for the
++    speaker: the speaker stream is PCM, with a notification;
++  * Android 9 or older, or a device without an Opus encoder, and Opus chosen for the microphone:
++    the microphone stream is PCM;
++  * computer without GStreamer receiving an Opus microphone stream: the stream is refused, the
++    device is told to stop, and a notification asks to install GStreamer or to choose PCM.
++
++## Computer audio -> device speaker (`audiostream`)
++
++| Direction | Type | Body | Payload |
++|---|---|---|---|
++| computer -> device | `kdeconnect.audiostream` | `sampleRate` (48000), `channels` (2), `encoding` (`pcm_s16le` or `opus`) | PCM or Opus stream |
++| computer -> device | `kdeconnect.audiostream` | `stop: true` | none |
++| device -> computer | `kdeconnect.audiostream.request` | `start: true` | none |
++| device -> computer | `kdeconnect.audiostream.request` | `stop: true` | none |
++
++Computer (GSConnect): when the speaker is switched on it creates a virtual output
++"<device> Speaker" (`module-null-sink`) and captures its monitor with `parec`. Only once the device
++has connected to the stream does it make the virtual output the default output (playing streams
++are moved over); until then the computer's sound is untouched. Switching off restores the previous
++output and removes the virtual output. Both can be turned off with the `virtual-sink` and `switch-output` plugin
++settings, in which case the monitor of the default output (`@DEFAULT_MONITOR@`) is streamed instead.
++Device (Android): `AudioTrack` playback (low latency mode on Android 8+) with audio focus, Wi-Fi
++and wake lock. Old audio is dropped when more than 200 ms is waiting to be played.
++
++## Device microphone -> computer (`micstream`)
++
++| Direction | Type | Body | Payload |
++|---|---|---|---|
++| device -> computer | `kdeconnect.micstream` | `sampleRate`, `channels` (1), `encoding` (`pcm_s16le` or `opus`) | PCM or Opus stream |
++| computer -> device | `kdeconnect.micstream.request` | `start: true`, optional `sampleRate`, `channels` | none |
++| computer -> device | `kdeconnect.micstream.request` | `stop: true` | none |
++
++The device may also start streaming on its own (switch on the device page); the computer then
++treats the microphone as switched on.
++
++Computer (GSConnect): when the stream starts it creates a virtual input "<device name> Microphone"
++(a single `module-pipe-source` that reads raw PCM from a FIFO) and writes the stream into it. No
++output device is created, so nothing extra appears in the Output list of the sound settings and
++nothing can be played into the microphone by mistake. The input is removed again when the stream
++ends. Like the virtual output of the speaker, its source and FIFO are named after the device id
++(`gsconnect_phone_mic_<id>`), so several paired devices can use their microphones at the same time
++without affecting each other.
++The input volume is set to the `gain` setting (percent, default 200) when the microphone starts, because
++phone microphones are usually quiet. Change it with
++`gsettings --schemadir ~/.local/share/gnome-shell/extensions/gsconnect@andyholmes.github.io/schemas set org.gnome.Shell.Extensions.GSConnect.Plugin.MicStream:/org/gnome/shell/extensions/gsconnect/device/<id>/plugin/micstream/ gain 300`.
++Device (Android): `AudioRecord` inside `MicStreamService`, a foreground service of type
++`microphone`. Android only lets an app start recording while it is visible or after the user
++taps a notification, so a `start` request that arrives while the app is in the background
++shows a notification that has to be tapped.
++
++## Phone calls
++
++* Microphone: while a call rings or is active, or Android silences the recording (it does that
++  during calls), the stream stays open but only zeros are sent, so nothing of the call reaches the
++  computer. The computer is not notified and just hears silence. When the call is over the audio
++  continues by itself.
++* Speaker: a short focus loss (notification, call on most phones) pauses playback and resumes
++  it. If the phone app takes the audio focus permanently for a call, playback waits and resumes
++  when the call ends. If no call shows up within 2 seconds the stream is stopped, as before.
++* Not tested on real devices or with every dialer. If Android invalidates the recorder after a
++  call, the microphone stream ends and has to be started again.
++
++## Requirements
++
++Computer: `sudo apt install pulseaudio-utils` (`parec`, `pactl`; also with PipeWire
++through pipewire-pulse). For Opus also `sudo apt install gstreamer1.0-tools
++gstreamer1.0-plugins-base gstreamer1.0-plugins-good` (only used while Opus is chosen). Device:
++Android 6+, RECORD_AUDIO permission for the microphone; Android 10+ to send the microphone as Opus.
++
++## Known limitations
++
++There is no clock drift correction, but
++the speaker stream cannot build up a delay: the device drops the oldest audio when more than 200 ms
++is waiting to be played (down to 100 ms), so a network stall or a fast sender clock costs a short
++cut instead of a lasting delay. With
++several paired devices each gets its own virtual output and its own virtual microphone, but only one
++stream can own the default output.
+diff --git a/REUSE.toml b/REUSE.toml
+index c070487..601fc2b 100644
+--- a/REUSE.toml
++++ b/REUSE.toml
+@@ -51,3 +51,9 @@ path = "webextension-chrome/images/**"
+ precedence = "aggregate"
+ SPDX-FileCopyrightText = "GSConnect Developers <>"
+ SPDX-License-Identifier = "GPL-2.0-or-later"
++
++[[annotations]]
++path = "README-procces.md"
++precedence = "aggregate"
++SPDX-FileCopyrightText = "GSConnect Developers <>"
++SPDX-License-Identifier = "GPL-2.0-or-later"
+diff --git a/data/org.gnome.Shell.Extensions.GSConnect.gschema.xml b/data/org.gnome.Shell.Extensions.GSConnect.gschema.xml
+index bbcb566..8e15081 100644
+--- a/data/org.gnome.Shell.Extensions.GSConnect.gschema.xml
++++ b/data/org.gnome.Shell.Extensions.GSConnect.gschema.xml
+@@ -62,7 +62,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
+       <default>{}</default>
+     </key>
+     <key name="menu-actions" type="as">
+-      <default>["sms", "ring", "mount", "commands", "share", "keyboard"]</default>
++      <default>["sms", "ring", "mount", "commands", "share", "keyboard", "startAudioStream", "stopAudioStream", "startMicStream", "stopMicStream"]</default>
+     </key>
+     <key name="name" type="s">
+       <default>""</default>
+@@ -90,6 +90,42 @@ SPDX-License-Identifier: GPL-2.0-or-later
+     </key>
+   </schema>
+ 
++  <schema id="org.gnome.Shell.Extensions.GSConnect.Plugin.AudioStream">
++    <key name="virtual-sink" type="b">
++      <default>true</default>
++      <summary>Create a virtual speaker output</summary>
++      <description>While the speaker is switched on, create an output named after the device that shows up in the sound settings. Audio played on it is only heard on the device. It is removed again when the speaker is switched off.</description>
++    </key>
++    <key name="switch-output" type="b">
++      <default>true</default>
++      <summary>Switch the default output while streaming</summary>
++      <description>While streaming, make the virtual speaker the default output and move playing streams to it. The previous output is restored afterwards. Needs the virtual speaker output.</description>
++    </key>
++    <key name="source" type="s">
++      <default>"@DEFAULT_MONITOR@"</default>
++      <summary>Audio source to stream</summary>
++      <description>PulseAudio/PipeWire source name passed to parec when the virtual speaker output is disabled or unavailable. The default streams whatever the default output is playing.</description>
++    </key>
++    <key name="sample-rate" type="i">
++      <default>48000</default>
++      <summary>Sample rate</summary>
++      <description>Sample rate in Hz of the PCM stream sent to the device.</description>
++    </key>
++    <key name="codec" type="s">
++      <choices>
++        <choice value="pcm"/>
++        <choice value="opus"/>
++      </choices>
++      <default>"pcm"</default>
++      <summary>Codec of the speaker stream</summary>
++      <description>pcm sends uncompressed audio, opus sends compressed audio (less data, needs GStreamer on this computer). Opus always runs at 48000 Hz. The setting is kept equal to the one on the device.</description>
++    </key>
++    <key name="auto-stop-speaker" type="b">
++      <default>false</default>
++      <summary>Stop the device speaker when unused</summary>
++      <description>Stop streaming audio to the device (the same as Stop Audio on Phone) when no sound has gone through it for 10 minutes. Counted separately from the microphone.</description>
++    </key>
++  </schema>
+   <schema id="org.gnome.Shell.Extensions.GSConnect.Plugin.Battery">
+     <key name="send-statistics" type="b">
+       <default>false</default>
+@@ -144,6 +180,33 @@ SPDX-License-Identifier: GPL-2.0-or-later
+       <default>'{}'</default>
+     </key>
+   </schema>
++  <schema id="org.gnome.Shell.Extensions.GSConnect.Plugin.MicStream">
++    <key name="sample-rate" type="i">
++      <default>48000</default>
++      <summary>Sample rate</summary>
++      <description>Sample rate in Hz requested from the device when recording starts.</description>
++    </key>
++    <key name="codec" type="s">
++      <choices>
++        <choice value="pcm"/>
++        <choice value="opus"/>
++      </choices>
++      <default>"pcm"</default>
++      <summary>Codec of the microphone stream</summary>
++      <description>pcm receives uncompressed audio, opus receives compressed audio (less data, needs GStreamer on this computer and Android 10 or newer on the device). Opus always runs at 48000 Hz. The setting is kept equal to the one on the device.</description>
++    </key>
++    <key name="gain" type="i">
++      <default>200</default>
++      <range min="50" max="1000"/>
++      <summary>Microphone volume</summary>
++      <description>Volume of the virtual microphone in percent, applied when the microphone is switched on. Raise it if the device microphone is too quiet.</description>
++    </key>
++    <key name="auto-stop-mic" type="b">
++      <default>false</default>
++      <summary>Stop the device microphone when unused</summary>
++      <description>Stop the device microphone (the same as Stop Phone Microphone) when no app has recorded from it for 10 minutes. Counted separately from the speaker.</description>
++    </key>
++  </schema>
+   <schema id="org.gnome.Shell.Extensions.GSConnect.Plugin.Ping"/>
+   <schema id="org.gnome.Shell.Extensions.GSConnect.Plugin.Presenter"/>
+   <schema id="org.gnome.Shell.Extensions.GSConnect.Plugin.RunCommand">
+diff --git a/data/ui/preferences-device-panel.ui b/data/ui/preferences-device-panel.ui
+index 634daab..349d1dd 100644
+--- a/data/ui/preferences-device-panel.ui
++++ b/data/ui/preferences-device-panel.ui
+@@ -315,6 +315,244 @@ SPDX-License-Identifier: GPL-2.0-or-later
+                                 </accessibility>
+                               </object>
+                             </child>
++                            <child>
++                              <object class="GtkListBoxRow" id="speaker-auto-stop">
++                                <property name="height_request">56</property>
++                                <property name="visible">True</property>
++                                <property name="can_focus">True</property>
++                                <property name="selectable">False</property>
++                                <property name="tooltip_text" translatable="yes">Stops playing audio on the phone when no sound has gone through it for 10 minutes</property>
++                                <child>
++                                  <object class="GtkGrid">
++                                    <property name="visible">True</property>
++                                    <property name="can_focus">False</property>
++                                    <property name="margin_start">12</property>
++                                    <property name="margin_end">12</property>
++                                    <property name="column_spacing">12</property>
++                                    <child>
++                                      <object class="GtkLabel" id="speaker-auto-stop-label">
++                                        <property name="visible">True</property>
++                                        <property name="can_focus">False</property>
++                                        <property name="halign">start</property>
++                                        <property name="valign">center</property>
++                                        <property name="hexpand">True</property>
++                                        <property name="vexpand">True</property>
++                                        <property name="label" translatable="yes">Stop phone speaker if unused for 10 min</property>
++                                        <accessibility>
++                                          <relation type="label-for" target="speaker-auto-stop"/>
++                                          <relation type="label-for" target="speaker-auto-stop-switch"/>
++                                        </accessibility>
++                                      </object>
++                                      <packing>
++                                        <property name="left_attach">0</property>
++                                        <property name="top_attach">0</property>
++                                      </packing>
++                                    </child>
++                                    <child>
++                                      <object class="GtkSwitch" id="speaker-auto-stop-switch">
++                                        <property name="visible">True</property>
++                                        <property name="can_focus">True</property>
++                                        <property name="halign">end</property>
++                                        <property name="valign">center</property>
++                                        <property name="action_name">settings.auto-stop-speaker</property>
++                                        <accessibility>
++                                          <relation type="controlled-by" target="speaker-auto-stop"/>
++                                          <relation type="labelled-by" target="speaker-auto-stop-label"/>
++                                        </accessibility>
++                                      </object>
++                                      <packing>
++                                        <property name="left_attach">1</property>
++                                        <property name="top_attach">0</property>
++                                      </packing>
++                                    </child>
++                                  </object>
++                                </child>
++                                <accessibility>
++                                  <relation type="controller-for" target="speaker-auto-stop-switch"/>
++                                  <relation type="labelled-by" target="speaker-auto-stop-label"/>
++                                </accessibility>
++                              </object>
++                            </child>
++                            <child>
++                              <object class="GtkListBoxRow" id="speaker-codec">
++                                <property name="height_request">56</property>
++                                <property name="visible">True</property>
++                                <property name="can_focus">True</property>
++                                <property name="selectable">False</property>
++                                <property name="tooltip_text" translatable="yes">PCM is uncompressed. Opus is compressed and uses less data, but needs GStreamer on this computer. The setting is the same on the phone.</property>
++                                <child>
++                                  <object class="GtkGrid">
++                                    <property name="visible">True</property>
++                                    <property name="can_focus">False</property>
++                                    <property name="margin_start">12</property>
++                                    <property name="margin_end">12</property>
++                                    <property name="column_spacing">12</property>
++                                    <child>
++                                      <object class="GtkLabel" id="speaker-codec-label">
++                                        <property name="visible">True</property>
++                                        <property name="can_focus">False</property>
++                                        <property name="halign">start</property>
++                                        <property name="valign">center</property>
++                                        <property name="hexpand">True</property>
++                                        <property name="vexpand">True</property>
++                                        <property name="label" translatable="yes">Phone speaker codec</property>
++                                        <accessibility>
++                                          <relation type="label-for" target="speaker-codec"/>
++                                          <relation type="label-for" target="speaker-codec-combo"/>
++                                        </accessibility>
++                                      </object>
++                                      <packing>
++                                        <property name="left_attach">0</property>
++                                        <property name="top_attach">0</property>
++                                      </packing>
++                                    </child>
++                                    <child>
++                                      <object class="GtkComboBoxText" id="speaker-codec-combo">
++                                        <property name="visible">True</property>
++                                        <property name="can_focus">True</property>
++                                        <property name="halign">end</property>
++                                        <property name="valign">center</property>
++                                        <items>
++                                          <item id="pcm">PCM</item>
++                                          <item id="opus">Opus</item>
++                                        </items>
++                                        <accessibility>
++                                          <relation type="controlled-by" target="speaker-codec"/>
++                                          <relation type="labelled-by" target="speaker-codec-label"/>
++                                        </accessibility>
++                                      </object>
++                                      <packing>
++                                        <property name="left_attach">1</property>
++                                        <property name="top_attach">0</property>
++                                      </packing>
++                                    </child>
++                                  </object>
++                                </child>
++                                <accessibility>
++                                  <relation type="controller-for" target="speaker-codec-combo"/>
++                                  <relation type="labelled-by" target="speaker-codec-label"/>
++                                </accessibility>
++                              </object>
++                            </child>
++                            <child>
++                              <object class="GtkListBoxRow" id="mic-auto-stop">
++                                <property name="height_request">56</property>
++                                <property name="visible">True</property>
++                                <property name="can_focus">True</property>
++                                <property name="selectable">False</property>
++                                <property name="tooltip_text" translatable="yes">Stops the phone microphone when no app has used it for 10 minutes</property>
++                                <child>
++                                  <object class="GtkGrid">
++                                    <property name="visible">True</property>
++                                    <property name="can_focus">False</property>
++                                    <property name="margin_start">12</property>
++                                    <property name="margin_end">12</property>
++                                    <property name="column_spacing">12</property>
++                                    <child>
++                                      <object class="GtkLabel" id="mic-auto-stop-label">
++                                        <property name="visible">True</property>
++                                        <property name="can_focus">False</property>
++                                        <property name="halign">start</property>
++                                        <property name="valign">center</property>
++                                        <property name="hexpand">True</property>
++                                        <property name="vexpand">True</property>
++                                        <property name="label" translatable="yes">Stop phone microphone if unused for 10 min</property>
++                                        <accessibility>
++                                          <relation type="label-for" target="mic-auto-stop"/>
++                                          <relation type="label-for" target="mic-auto-stop-switch"/>
++                                        </accessibility>
++                                      </object>
++                                      <packing>
++                                        <property name="left_attach">0</property>
++                                        <property name="top_attach">0</property>
++                                      </packing>
++                                    </child>
++                                    <child>
++                                      <object class="GtkSwitch" id="mic-auto-stop-switch">
++                                        <property name="visible">True</property>
++                                        <property name="can_focus">True</property>
++                                        <property name="halign">end</property>
++                                        <property name="valign">center</property>
++                                        <property name="action_name">settings.auto-stop-mic</property>
++                                        <accessibility>
++                                          <relation type="controlled-by" target="mic-auto-stop"/>
++                                          <relation type="labelled-by" target="mic-auto-stop-label"/>
++                                        </accessibility>
++                                      </object>
++                                      <packing>
++                                        <property name="left_attach">1</property>
++                                        <property name="top_attach">0</property>
++                                      </packing>
++                                    </child>
++                                  </object>
++                                </child>
++                                <accessibility>
++                                  <relation type="controller-for" target="mic-auto-stop-switch"/>
++                                  <relation type="labelled-by" target="mic-auto-stop-label"/>
++                                </accessibility>
++                              </object>
++                            </child>
++                            <child>
++                              <object class="GtkListBoxRow" id="mic-codec">
++                                <property name="height_request">56</property>
++                                <property name="visible">True</property>
++                                <property name="can_focus">True</property>
++                                <property name="selectable">False</property>
++                                <property name="tooltip_text" translatable="yes">PCM is uncompressed. Opus is compressed and uses less data, but needs GStreamer on this computer and Android 10 or newer on the phone. The setting is the same on the phone.</property>
++                                <child>
++                                  <object class="GtkGrid">
++                                    <property name="visible">True</property>
++                                    <property name="can_focus">False</property>
++                                    <property name="margin_start">12</property>
++                                    <property name="margin_end">12</property>
++                                    <property name="column_spacing">12</property>
++                                    <child>
++                                      <object class="GtkLabel" id="mic-codec-label">
++                                        <property name="visible">True</property>
++                                        <property name="can_focus">False</property>
++                                        <property name="halign">start</property>
++                                        <property name="valign">center</property>
++                                        <property name="hexpand">True</property>
++                                        <property name="vexpand">True</property>
++                                        <property name="label" translatable="yes">Phone microphone codec</property>
++                                        <accessibility>
++                                          <relation type="label-for" target="mic-codec"/>
++                                          <relation type="label-for" target="mic-codec-combo"/>
++                                        </accessibility>
++                                      </object>
++                                      <packing>
++                                        <property name="left_attach">0</property>
++                                        <property name="top_attach">0</property>
++                                      </packing>
++                                    </child>
++                                    <child>
++                                      <object class="GtkComboBoxText" id="mic-codec-combo">
++                                        <property name="visible">True</property>
++                                        <property name="can_focus">True</property>
++                                        <property name="halign">end</property>
++                                        <property name="valign">center</property>
++                                        <items>
++                                          <item id="pcm">PCM</item>
++                                          <item id="opus">Opus</item>
++                                        </items>
++                                        <accessibility>
++                                          <relation type="controlled-by" target="mic-codec"/>
++                                          <relation type="labelled-by" target="mic-codec-label"/>
++                                        </accessibility>
++                                      </object>
++                                      <packing>
++                                        <property name="left_attach">1</property>
++                                        <property name="top_attach">0</property>
++                                      </packing>
++                                    </child>
++                                  </object>
++                                </child>
++                                <accessibility>
++                                  <relation type="controller-for" target="mic-codec-combo"/>
++                                  <relation type="labelled-by" target="mic-codec-label"/>
++                                </accessibility>
++                              </object>
++                            </child>
+                             <accessibility>
+                               <relation type="labelled-by" target="desktop-list-label"/>
+                             </accessibility>
+diff --git a/po/POTFILES b/po/POTFILES
+index 3641ff4..9e94527 100644
+--- a/po/POTFILES
++++ b/po/POTFILES
+@@ -26,10 +26,12 @@ src/service/device.js
+ src/service/init.js
+ src/service/manager.js
+ src/service/backends/lan.js
++src/service/plugins/audiostream.js
+ src/service/plugins/battery.js
+ src/service/plugins/clipboard.js
+ src/service/plugins/contacts.js
+ src/service/plugins/findmyphone.js
++src/service/plugins/micstream.js
+ src/service/plugins/mousepad.js
+ src/service/plugins/mpris.js
+ src/service/plugins/notification.js
+@@ -46,6 +48,7 @@ src/service/ui/legacyMessaging.js
+ src/service/ui/messaging.js
+ src/service/ui/mousepad.js
+ src/service/ui/service.js
++src/service/utils/opus.js
+ src/shell/device.js
+ src/shell/notification.js
+ webextension/gettext.js
+diff --git a/src/preferences/device.js b/src/preferences/device.js
+index 3510420..67a8c5c 100644
+--- a/src/preferences/device.js
++++ b/src/preferences/device.js
+@@ -266,6 +266,8 @@ export const Panel = GObject.registerClass({
+         // Sharing
+         'sharing', 'sharing-page',
+         'desktop-list', 'clipboard', 'clipboard-sync', 'mousepad', 'mpris', 'systemvolume',
++        'speaker-auto-stop', 'mic-auto-stop',
++        'speaker-codec', 'speaker-codec-combo', 'mic-codec', 'mic-codec-combo',
+         'share', 'share-list', 'receive-files', 'receive-directory',
+         'links', 'links-list', 'launch-urls',
+ 
+@@ -446,6 +448,16 @@ export const Panel = GObject.registerClass({
+         this.actions.add_action(settings.create_action('custom-battery-notification-value'));
+         this.actions.add_action(settings.create_action('full-battery-notification'));
+ 
++        settings = this.pluginSettings('audiostream');
++        this.actions.add_action(settings.create_action('auto-stop-speaker'));
++        settings.bind('codec', this.speaker_codec_combo, 'active-id',
++            Gio.SettingsBindFlags.DEFAULT);
++
++        settings = this.pluginSettings('micstream');
++        this.actions.add_action(settings.create_action('auto-stop-mic'));
++        settings.bind('codec', this.mic_codec_combo, 'active-id',
++            Gio.SettingsBindFlags.DEFAULT);
++
+         settings = this.pluginSettings('clipboard');
+         this.actions.add_action(settings.create_action('send-content'));
+         this.actions.add_action(settings.create_action('receive-content'));
+@@ -518,6 +530,8 @@ export const Panel = GObject.registerClass({
+             row.visible = this.get_outgoing_supported(`${name}.request`);
+         });
+ 
++        this._updateAudioRows();
++
+         // Separators & Sorting
+         this.desktop_list.set_header_func(rowSeparators);
+ 
+@@ -537,6 +551,22 @@ export const Panel = GObject.registerClass({
+         this.share_list.prev = this.desktop_list;
+     }
+ 
++    /**
++     * The auto-stop switches and codec choices only make sense while the
++     * matching plugin is supported by the device (a custom protocol, stock
++     * KDE Connect has none of it) and not disabled.
++     */
++    _updateAudioRows() {
++        const supported = this.settings.get_strv('supported-plugins');
++        const disabled = this.settings.get_strv('disabled-plugins');
++        const active = name => supported.includes(name) && !disabled.includes(name);
++
++        this.speaker_auto_stop.visible = active('audiostream');
++        this.speaker_codec.visible = active('audiostream');
++        this.mic_auto_stop.visible = active('micstream');
++        this.mic_codec.visible = active('micstream');
++    }
++
+     _onReceiveDirectoryChanged(settings, key) {
+         let receiveDir = settings.get_string(key);
+ 
+@@ -1054,6 +1084,8 @@ export const Panel = GObject.registerClass({
+             return !this._disabledPlugins.includes(name);
+         });
+ 
++        this._updateAudioRows();
++
+         if (key !== null)
+             this._updatePlugins();
+     }
+diff --git a/src/service/backends/lan.js b/src/service/backends/lan.js
+index 971267a..473c72d 100644
+--- a/src/service/backends/lan.js
++++ b/src/service/backends/lan.js
+@@ -77,6 +77,24 @@ export function _configureSocket(connection) {
+ }
+ 
+ 
++/**
++ * Turn off Nagle's algorithm on a payload socket. Streamed audio is written
++ * in small chunks, and with Nagle's algorithm they would sit in the send
++ * buffer waiting for an ACK, which adds latency.
++ *
++ * IPPROTO_TCP is 6 and TCP_NODELAY is 1 on both Linux and FreeBSD.
++ *
++ * @param {Gio.SocketConnection} connection - The connection to configure
++ */
++export function _setNoDelay(connection) {
++    try {
++        connection.socket.set_option(6, 1, 1); // TCP_NODELAY
++    } catch (e) {
++        debug(e, 'Configuring Socket (TCP_NODELAY)');
++    }
++}
++
++
+ /**
+  * Resolve a network interface name to its index, for use as an IPv6 scope id.
+  *
+@@ -943,7 +961,10 @@ export const Channel = GObject.registerClass({
+ 
+         const client = new Gio.SocketClient({enable_proxy: false});
+         const connection = await client.connect_async(address, cancellable)
+-            .then(this._encryptClient.bind(this));
++            .then(connection => {
++                _setNoDelay(connection);
++                return this._encryptClient(connection);
++            });
+ 
+         // Start the transfer
+         const transferredSize = await target.splice_async(
+@@ -952,6 +973,11 @@ export const Channel = GObject.registerClass({
+              Gio.OutputStreamSpliceFlags.CLOSE_TARGET),
+             GLib.PRIORITY_DEFAULT, cancellable);
+ 
++        // A negative payloadSize means an endless stream of unknown length
++        // (eg. audio), so there is nothing to compare against
++        if (packet.payloadSize < 0)
++            return;
++
+         // If we get less than expected, we've certainly got corruption
+         if (transferredSize < packet.payloadSize) {
+             throw new Gio.IOErrorEnum({
+@@ -969,7 +995,26 @@ export const Channel = GObject.registerClass({
+         }
+     }
+ 
+-    async upload(packet, source, size, cancellable = null) {
++    /**
++     * Send a packet with a payload and stream `source` to the device once it
++     * connects to the payload socket.
++     *
++     * @param {Core.Packet|object} packet - The packet announcing the payload
++     * @param {Gio.InputStream} source - The stream to send
++     * @param {number} size - The payload size, or -1 for an endless stream
++     * @param {Gio.Cancellable} [cancellable] - Cancels the whole transfer
++     * @param {object} [options] - Optional settings
++     * @param {number} [options.timeout] - Seconds to wait for the device to
++     *     connect (and finish the TLS handshake), 0 waits forever. When it
++     *     runs out, a `Gio.IOErrorEnum.TIMED_OUT` error is thrown.
++     * @param {Function} [options.onConnected] - Called once the device has
++     *     connected, right before the data starts to flow. It is not awaited
++     *     and its errors are only logged.
++     * @returns {Promise<void>} Resolves when the transfer is done
++     */
++    async upload(packet, source, size, cancellable = null, options = {}) {
++        const {timeout = 0, onConnected = null} = options;
++
+         // Start listening on the first available port between 1739-1764
+         const listener = new Gio.SocketListener();
+         let port = TRANSFER_MIN;
+@@ -989,19 +1034,79 @@ export const Channel = GObject.registerClass({
+         }
+ 
+         // Listen for the incoming connection
++        let rawConnection = null;
+         const acceptConnection = listener.accept_async(cancellable)
+-            .then(result => this._encryptServer(result[0]));
++            .then(result => {
++                rawConnection = result[0];
++                _setNoDelay(rawConnection);
++                return this._encryptServer(rawConnection);
++            });
+ 
+-        // Create an upload request
+-        packet.body.payloadHash = this.checksum;
+-        packet.payloadSize = size;
+-        packet.payloadTransferInfo = {port: port};
+-        const requestUpload = this.sendPacket(new Core.Packet(packet),
+-            cancellable);
++        // Give up if the device never connects. This also covers a stalled
++        // TLS handshake, which the accept's cancellable would not stop.
++        let timeoutId = 0;
++        let timeoutPromise = null;
++
++        if (timeout > 0) {
++            timeoutPromise = new Promise((resolve, reject) => {
++                timeoutId = GLib.timeout_add_seconds(
++                    GLib.PRIORITY_DEFAULT,
++                    timeout,
++                    () => {
++                        timeoutId = 0;
++                        reject(new Gio.IOErrorEnum({
++                            code: Gio.IOErrorEnum.TIMED_OUT,
++                            message: 'Timed out waiting for the device',
++                        }));
++
++                        return GLib.SOURCE_REMOVE;
++                    }
++                );
++            });
++        }
++
++        let connection;
++
++        try {
++            // Create an upload request
++            packet.body.payloadHash = this.checksum;
++            packet.payloadSize = size;
++            packet.payloadTransferInfo = {port: port};
++            const requestUpload = this.sendPacket(new Core.Packet(packet),
++                cancellable);
++
++            // Request an upload stream, accept the connection and get the
++            // output
++            const waiting = Promise.all([requestUpload, acceptConnection]);
++
++            [, connection] = await (timeoutPromise !== null
++                ? Promise.race([waiting, timeoutPromise])
++                : waiting);
++        } catch (e) {
++            // Drop a half-open connection (eg. a stalled handshake)
++            if (rawConnection !== null)
++                rawConnection.close_async(GLib.PRIORITY_DEFAULT, null, null);
+ 
+-        // Request an upload stream, accept the connection and get the output
+-        const [, connection] = await Promise.all([requestUpload,
+-            acceptConnection]);
++            throw e;
++        } finally {
++            if (timeoutId > 0)
++                GLib.source_remove(timeoutId);
++
++            // Nobody else is going to connect: free the port, and stop a
++            // pending accept
++            listener.close();
++        }
++
++        // The device is connected, the caller can now react (eg. switch the
++        // audio output)
++        if (onConnected !== null) {
++            try {
++                Promise.resolve(onConnected())
++                    .catch(e => debug(e, this.device.name));
++            } catch (e) {
++                debug(e, this.device.name);
++            }
++        }
+ 
+         // Start the transfer
+         const transferredSize = await connection.output_stream.splice_async(
+@@ -1010,7 +1115,8 @@ export const Channel = GObject.registerClass({
+              Gio.OutputStreamSpliceFlags.CLOSE_TARGET),
+             GLib.PRIORITY_DEFAULT, cancellable);
+ 
+-        if (transferredSize !== size) {
++        // A negative size means an endless stream of unknown length
++        if (size >= 0 && transferredSize !== size) {
+             throw new Gio.IOErrorEnum({
+                 code: Gio.IOErrorEnum.PARTIAL_INPUT,
+                 message: 'Transfer incomplete',
+diff --git a/src/service/plugins/audiostream.js b/src/service/plugins/audiostream.js
+new file mode 100644
+index 0000000..4fe1994
+--- /dev/null
++++ b/src/service/plugins/audiostream.js
+@@ -0,0 +1,890 @@
++// SPDX-FileCopyrightText: GSConnect Developers https://github.com/GSConnect
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++import Gio from 'gi://Gio';
++import GLib from 'gi://GLib';
++import GObject from 'gi://GObject';
++
++import Plugin from '../plugin.js';
++import IdleTimer from '../utils/idle.js';
++import * as Opus from '../utils/opus.js';
++
++
++export const Metadata = {
++    label: _('Audio Stream'),
++    description: _('Play this computer\'s audio on the device speaker'),
++    id: 'org.gnome.Shell.Extensions.GSConnect.Plugin.AudioStream',
++    incomingCapabilities: [
++        'kdeconnect.audiostream.request',
++        'kdeconnect.audiostream.codec',
++    ],
++    outgoingCapabilities: [
++        'kdeconnect.audiostream',
++        'kdeconnect.audiostream.codec',
++    ],
++    actions: {
++        startAudioStream: {
++            label: _('Play Audio on Phone'),
++            icon_name: 'audio-speakers-symbolic',
++
++            parameter_type: null,
++            incoming: [],
++            outgoing: ['kdeconnect.audiostream'],
++        },
++        stopAudioStream: {
++            label: _('Stop Audio on Phone'),
++            icon_name: 'media-playback-stop-symbolic',
++
++            parameter_type: null,
++            incoming: [],
++            outgoing: ['kdeconnect.audiostream'],
++        },
++    },
++};
++
++
++// How long to wait for the device to connect to the audio stream. If it never
++// does, the stream is given up and everything is put back as it was.
++const CONNECT_TIMEOUT_SECONDS = 15;
++
++// Bitrate of the Opus stream (stereo), in bits per second
++const OPUS_BITRATE = 96000;
++
++// How long nothing may be played before the stream is stopped (only if the
++// `auto-stop-speaker` setting is on)
++const IDLE_TIMEOUT_SECONDS = 10 * 60;
++
++// Loudest sample (of 32768) that still counts as silence. Digital silence is
++// exactly 0, this leaves room for dither noise.
++const SILENCE_PEAK = 64;
++
++
++/**
++ * AudioStream Plugin
++ *
++ * Streams the audio that is playing on this computer (the monitor of the
++ * default PulseAudio/PipeWire sink) to the paired device as raw PCM over a
++ * KDE Connect payload socket. The device is expected to play it back.
++ *
++ * Protocol (custom, ignored by stock KDE Connect):
++ *
++ *   computer -> device  kdeconnect.audiostream
++ *       body: {sampleRate: 48000, channels: 2, encoding: 'pcm_s16le'}
++ *       payload: endless PCM stream (payloadSize = -1)
++ *
++ *       With the `codec` setting on Opus the body is {sampleRate: 48000,
++ *       channels: 2, encoding: 'opus'} and the payload is Opus, see
++ *       utils/opus.js for the framing.
++ *
++ *   computer <-> device  kdeconnect.audiostream.codec
++ *       body: {codec: 'pcm' | 'opus'} sets the `codec` setting on the other
++ *       side (so the setting is the same on both), {request: true} asks for
++ *       it. The computer asks when it connects, so the device's value wins.
++ *
++ *   computer -> device  kdeconnect.audiostream  body: {stop: true}
++ *       (no payload) asks the device to stop playback
++ *
++ *   device -> computer  kdeconnect.audiostream.request  body: {stop: true}
++ *       asks the computer to stop streaming
++ *
++ *   device -> computer  kdeconnect.audiostream.request  body: {start: true}
++ *       asks the computer to start streaming (the switch on the device)
++ *
++ * Nothing is streamed and nothing is created until the stream is switched on
++ * (Play Audio on Phone). Then a virtual output "<device> Speaker" (a null
++ * sink) is created, so it shows up in the sound settings and anything played
++ * on it is only heard on the device. Once the device has connected to the
++ * stream, the default output is switched to it (and running streams are moved
++ * over); until then the computer keeps playing on its normal output, and if the
++ * device does not connect within 15 seconds the stream is cancelled. Switching
++ * off restores
++ * the previous output and removes the virtual output again. Both behaviours
++ * can be turned off in the plugin settings, in which case the monitor of the
++ * default output is streamed.
++ *
++ * With the `auto-stop-speaker` setting on, the stream is stopped (the same as
++ * Stop Audio on Phone) when no sound has gone through the streamed source for
++ * 10 minutes. That covers both "no app is playing" and "an app is playing
++ * silence". The level is measured on a second, low rate mono capture of the
++ * same source, so it costs next to nothing, and it only runs while the
++ * setting is on and the stream is on.
++ *
++ * Requires `parec` and `pactl` (Debian/Ubuntu: apt install pulseaudio-utils).
++ * Opus also needs GStreamer, see utils/opus.js. Without it the stream is PCM.
++ */
++const AudioStreamPlugin = GObject.registerClass({
++    GTypeName: 'GSConnectAudioStreamPlugin',
++}, class AudioStreamPlugin extends Plugin {
++
++    _init(device) {
++        super._init(device, 'audiostream');
++
++        this._streaming = false;
++        this._proc = null;
++        this._streamCancellable = null;
++
++        // Encodes the stream when the codec is Opus
++        this._encProc = null;
++
++        // Keeps the codec setting equal to the one on the device
++        this._codecSync = new Opus.CodecSync(
++            this,
++            'kdeconnect.audiostream.codec'
++        );
++
++        // Virtual output state
++        this._sinkModule = null;
++        this._sinkPending = null;
++        this._previousSink = null;
++
++        // Loading/unloading the sink and switching/restoring the default
++        // output all touch the same PulseAudio state: run them one by one
++        this._outputChain = Promise.resolve();
++
++        // Stops the stream when nothing has been played for a while
++        this._idleTimer = new IdleTimer(
++            IDLE_TIMEOUT_SECONDS,
++            () => this._onIdleTimeout()
++        );
++        this._streamSource = null;
++        this._levelProc = null;
++        this._levelCancellable = null;
++
++        if (this.settings) {
++            this._autoStopChangedId = this.settings.connect(
++                'changed::auto-stop-speaker',
++                () => this._updateIdleWatch()
++            );
++        }
++    }
++
++    get _sinkName() {
++        return `gsconnect_speaker_${this.device.id.replace(/\W+/g, '_')}`;
++    }
++
++    get streaming() {
++        return this._streaming;
++    }
++
++    connected() {
++        super.connected();
++        this._updateActions();
++        this._codecSync.connected();
++
++        // A crashed or restarted shell leaves its virtual output behind
++        this._serialize(() => this._unloadStaleSink())
++            .catch(e => debug(e, this.device.name));
++    }
++
++    disconnected() {
++        this._stopStream();
++        this._unloadVirtualSink();
++        super.disconnected();
++    }
++
++    handlePacket(packet) {
++        switch (packet.type) {
++            case 'kdeconnect.audiostream.codec':
++                this._codecSync.handlePacket(packet);
++                break;
++
++            case 'kdeconnect.audiostream.request':
++                if (packet.body.stop)
++                    this.stopAudioStream();
++                else if (packet.body.start)
++                    this.startAudioStream();
++                break;
++        }
++    }
++
++    /**
++     * Only one of start/stop is available at a time, the menu hides disabled
++     * actions.
++     */
++    _updateActions() {
++        const start = this.device.lookup_action('startAudioStream');
++        const stop = this.device.lookup_action('stopAudioStream');
++
++        if (start !== null)
++            start.enabled = this.device.connected && !this._streaming;
++
++        if (stop !== null)
++            stop.enabled = this.device.connected && this._streaming;
++    }
++
++    _getSetting(key, fallback) {
++        try {
++            if (this.settings)
++                return this.settings.get_value(key).unpack();
++        } catch (e) {
++            debug(e, this.device.name);
++        }
++
++        return fallback;
++    }
++
++    /**
++     * Run a pactl command and return its trimmed output.
++     *
++     * @param {string[]} args - Arguments for pactl
++     * @returns {Promise<string>} The command's stdout
++     */
++    async _pactl(args) {
++        const proc = new Gio.Subprocess({
++            argv: ['pactl', ...args],
++            flags: Gio.SubprocessFlags.STDOUT_PIPE |
++                   Gio.SubprocessFlags.STDERR_SILENCE,
++        });
++        proc.init(null);
++
++        const [stdout] = await proc.communicate_utf8_async(null, null);
++
++        if (!proc.get_successful())
++            throw new Error(`pactl ${args[0]} failed`);
++
++        return stdout.trim();
++    }
++
++    /**
++     * Run `pactl list short <what>` and return the rows split into columns.
++     *
++     * @param {string} what - `sinks`, `sink-inputs` or `modules`
++     * @returns {Promise<string[][]>} The rows
++     */
++    async _pactlList(what) {
++        const out = await this._pactl(['list', 'short', what]);
++
++        return out.split('\n').filter(Boolean).map(line => line.split('\t'));
++    }
++
++    /**
++     * Run `task` once every earlier output task has finished, so that
++     * loading the sink, switching the output, restoring it and unloading the
++     * sink can never overlap (eg. Stop pressed in the middle of a switch).
++     *
++     * @param {Function} task - Async function to run
++     * @returns {Promise<*>} The task's result
++     */
++    _serialize(task) {
++        const result = this._outputChain.then(task);
++
++        // A failing task must not block the ones queued behind it
++        this._outputChain = result.catch(() => {});
++
++        return result;
++    }
++
++    /**
++     * Create the virtual output for this device, unless it already exists.
++     *
++     * @returns {Promise<string|null>} The sink name, or null if disabled
++     */
++    _ensureVirtualSink() {
++        if (!this._getSetting('virtual-sink', true))
++            return Promise.resolve(null);
++
++        // Connecting and starting a stream can race, load the module once
++        if (this._sinkPending === null) {
++            this._sinkPending = this._serialize(() => this._loadVirtualSink()).finally(() => {
++                this._sinkPending = null;
++            });
++        }
++
++        return this._sinkPending;
++    }
++
++    /**
++     * Unload the virtual output modules that this plugin did not load itself.
++     *
++     * After the shell crashed or restarted the old output is still there, but
++     * the module id is lost, so it would never be unloaded. Find it by its
++     * sink name instead.
++     *
++     * @returns {Promise<void>} Resolves once the leftovers are gone
++     */
++    async _unloadStaleSink() {
++        const name = `sink_name=${this._sinkName}`;
++        const modules = await this._pactlList('modules');
++
++        for (const [id, type, args = ''] of modules) {
++            // Ours is unloaded by _unloadVirtualSink()
++            if (type !== 'module-null-sink' || id === this._sinkModule)
++                continue;
++
++            if (!args.replace(/["']/g, '').split(/\s+/).includes(name))
++                continue;
++
++            try {
++                await this._pactl(['unload-module', id]);
++            } catch (e) {
++                debug(e, this.device.name);
++            }
++        }
++    }
++
++    async _loadVirtualSink() {
++        const name = this._sinkName;
++        let sinks = await this._pactlList('sinks');
++
++        // Already loaded by this plugin
++        if (this._sinkModule !== null && sinks.some(row => row[1] === name))
++            return name;
++
++        // Anything else with this name is a leftover: remove it so the new
++        // module is ours and gets unloaded again
++        await this._unloadStaleSink();
++        sinks = await this._pactlList('sinks');
++
++        // Could not remove it, use it as it is
++        if (sinks.some(row => row[1] === name))
++            return name;
++
++        // Quotes would end the description early
++        const label = `${this.device.name} Speaker`.replace(/["\\]/g, '');
++
++        this._sinkModule = await this._pactl([
++            'load-module', 'module-null-sink',
++            `sink_name=${name}`,
++            `sink_properties=device.description="${label}"`,
++        ]);
++
++        return name;
++    }
++
++    /**
++     * Unload the virtual output. Queued behind any pending restore, so the
++     * streams are moved back before the sink goes away.
++     *
++     * @returns {Promise<void>} Resolves once the sink is gone
++     */
++    _unloadVirtualSink() {
++        return this._serialize(async () => {
++            const id = this._sinkModule;
++            this._sinkModule = null;
++
++            if (id === null)
++                return;
++
++            try {
++                await this._pactl(['unload-module', id]);
++            } catch (e) {
++                debug(e, this.device.name);
++            }
++        });
++    }
++
++    /**
++     * Make `sinkName` the default output and move the streams that are playing
++     * on the current default output over to it.
++     *
++     * @param {string} sinkName - The sink to switch to
++     * @param {Gio.Cancellable} [cancellable] - Skip the switch if cancelled
++     * @returns {Promise<void>} Resolves once the switch is done
++     */
++    _switchOutput(sinkName, cancellable = null) {
++        return this._serialize(async () => {
++            // Stopped while this was waiting in the queue
++            if (cancellable?.is_cancelled())
++                return;
++
++            const previous = await this._pactl(['get-default-sink']);
++
++            if (previous === sinkName)
++                return;
++
++            // Remember it first, so it is restored even if we are stopped
++            // midway
++            this._previousSink = previous;
++            await this._pactl(['set-default-sink', sinkName]);
++
++            const sinks = await this._pactlList('sinks');
++            const from = sinks.find(row => row[1] === previous)?.[0];
++
++            if (from === undefined)
++                return;
++
++            for (const [id, sink] of await this._pactlList('sink-inputs')) {
++                if (sink !== from)
++                    continue;
++
++                try {
++                    await this._pactl(['move-sink-input', id, sinkName]);
++                } catch (e) {
++                    debug(e, this.device.name);
++                }
++            }
++        });
++    }
++
++    /**
++     * Undo _switchOutput(): restore the default output and move the streams
++     * that are on the virtual output back. Runs after any switch that is still
++     * in progress and reads the state only when its turn comes.
++     *
++     * @returns {Promise<void>} Resolves once the output is restored
++     */
++    _restoreOutput() {
++        return this._serialize(async () => {
++            const previous = this._previousSink;
++            this._previousSink = null;
++
++            if (previous === null)
++                return;
++
++            try {
++                const sinks = await this._pactlList('sinks');
++                const ours = sinks.find(row => row[1] === this._sinkName)?.[0];
++
++                await this._pactl(['set-default-sink', previous]);
++
++                if (ours === undefined)
++                    return;
++
++                for (const [id, sink] of await this._pactlList('sink-inputs')) {
++                    if (sink === ours)
++                        await this._pactl(['move-sink-input', id, previous]);
++                }
++            } catch (e) {
++                // eg. the previous output was unplugged in the meantime
++                debug(e, this.device.name);
++            }
++        });
++    }
++
++    /**
++     * Start capturing the audio output and streaming it to the device.
++     */
++    async startAudioStream() {
++        if (this._streaming || !this.device.connected)
++            return;
++
++        let sampleRate = this._getSetting('sample-rate', 48000);
++        const channels = 2;
++        let source = this._getSetting('source', '@DEFAULT_MONITOR@');
++
++        this._streaming = true;
++        const cancellable = new Gio.Cancellable();
++        this._streamCancellable = cancellable;
++        this._updateActions();
++
++        let proc = null;
++        let encProc = null;
++        let sink = null;
++
++        try {
++            // Opus needs GStreamer: without it the stream is PCM
++            let opus = this._codecSync.codec === Opus.CODEC_OPUS;
++
++            if (opus && !await Opus.isAvailable()) {
++                opus = false;
++
++                this.device.showNotification({
++                    id: 'audiostream-error',
++                    title: _('Audio Stream'),
++                    body: Opus.MISSING_MESSAGE,
++                    icon: new Gio.ThemedIcon({name: 'dialog-warning-symbolic'}),
++                });
++            }
++
++            // Opus always runs at 48000 Hz
++            if (opus)
++                sampleRate = Opus.SAMPLE_RATE;
++
++            // Stopped while GStreamer was being looked for
++            if (cancellable.is_cancelled())
++                return;
++
++            // Prefer the virtual output. If it can't be created (eg. pactl
++            // is missing) fall back to the monitor of the default output.
++            // Creating it is silent: the default output is only switched
++            // once the device has connected (see onConnected below).
++            try {
++                sink = await this._ensureVirtualSink();
++
++                if (sink !== null)
++                    source = `${sink}.monitor`;
++            } catch (e) {
++                debug(e, this.device.name);
++                sink = null;
++            }
++
++            // Stopped while the virtual output was being set up
++            if (cancellable.is_cancelled())
++                return;
++
++            // parec writes raw PCM to stdout. A small latency target keeps the
++            // buffering in the audio server short.
++            proc = new Gio.Subprocess({
++                argv: [
++                    'parec',
++                    '--raw',
++                    `--device=${source}`,
++                    '--format=s16le',
++                    `--rate=${sampleRate}`,
++                    `--channels=${channels}`,
++                    '--latency-msec=40',
++                    `--client-name=GSConnect (${this.device.name})`,
++                    '--stream-name=Audio to device',
++                ],
++                flags: Gio.SubprocessFlags.STDOUT_PIPE,
++            });
++            proc.init(null);
++            this._proc = proc;
++
++            this._streamSource = source;
++            this._updateIdleWatch();
++
++            let stdout = proc.get_stdout_pipe();
++
++            if (opus) {
++                // parec -> encoder -> device. The encoder reads raw PCM and
++                // writes framed Opus, so the rest is the same as for PCM.
++                encProc = new Gio.Subprocess({
++                    argv: Opus.encoderArgv(channels, OPUS_BITRATE),
++                    flags: Gio.SubprocessFlags.STDIN_PIPE |
++                           Gio.SubprocessFlags.STDOUT_PIPE,
++                });
++                encProc.init(null);
++                this._encProc = encProc;
++
++                // Ends when parec is stopped or the stream is cancelled
++                encProc.get_stdin_pipe().splice_async(
++                    stdout,
++                    (Gio.OutputStreamSpliceFlags.CLOSE_SOURCE |
++                     Gio.OutputStreamSpliceFlags.CLOSE_TARGET),
++                    GLib.PRIORITY_DEFAULT,
++                    cancellable
++                ).catch(e => {
++                    if (!e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
++                        debug(e, this.device.name);
++                });
++
++                stdout = encProc.get_stdout_pipe();
++            }
++
++            const packet = {
++                type: 'kdeconnect.audiostream',
++                body: {
++                    sampleRate: sampleRate,
++                    channels: channels,
++                    encoding: opus ? Opus.ENCODING_OPUS : Opus.ENCODING_PCM,
++                },
++            };
++
++            // The stream has no known length, so payloadSize is -1. upload()
++            // reports a size mismatch once the stream ends, which is expected.
++            // It gives up if the device does not connect in time, and only
++            // then (onConnected) is the default output switched, so the
++            // computer is never left silent by a device that doesn't answer.
++            await this.device.channel.upload(
++                packet,
++                stdout,
++                -1,
++                cancellable,
++                {
++                    timeout: CONNECT_TIMEOUT_SECONDS,
++                    onConnected: () => {
++                        if (sink === null ||
++                            !this._getSetting('switch-output', true))
++                            return;
++
++                        this._switchOutput(sink, cancellable)
++                            .catch(e => debug(e, this.device.name));
++                    },
++                }
++            );
++        } catch (e) {
++            if (!e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED) &&
++                !e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.PARTIAL_INPUT))
++                debug(e, this.device.name);
++
++            // The device never connected: tell the user, and the device
++            // (which may just be slow) not to start playing later
++            if (e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.TIMED_OUT) &&
++                this._streamCancellable === cancellable) {
++                this.device.showNotification({
++                    id: 'audiostream-timeout',
++                    title: _('Audio Stream'),
++                    body: _('The device did not connect to the audio stream'),
++                    icon: new Gio.ThemedIcon({name: 'dialog-warning-symbolic'}),
++                });
++
++                try {
++                    if (this.device.connected) {
++                        this.device.sendPacket({
++                            type: 'kdeconnect.audiostream',
++                            body: {stop: true},
++                        });
++                    }
++                } catch (err) {
++                    debug(err, this.device.name);
++                }
++            }
++
++            if (e.message?.includes('No such file') ||
++                e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND)) {
++                this.device.showNotification({
++                    id: 'audiostream-error',
++                    title: _('Audio Stream'),
++                    body: _('parec was not found. Install pulseaudio-utils.'),
++                    icon: new Gio.ThemedIcon({name: 'dialog-error-symbolic'}),
++                });
++            }
++        } finally {
++            // A newer stream may already have replaced this one, so only tear
++            // down shared state if it still belongs to this session
++            if (this._streamCancellable === cancellable) {
++                this._stopStream();
++            } else {
++                proc?.force_exit();
++                encProc?.force_exit();
++            }
++        }
++    }
++
++    /**
++     * Stop streaming and tell the device to stop playback.
++     */
++    stopAudioStream() {
++        if (!this._streaming)
++            return;
++
++        this._stopStream();
++
++        try {
++            if (this.device.connected) {
++                this.device.sendPacket({
++                    type: 'kdeconnect.audiostream',
++                    body: {stop: true},
++                });
++            }
++        } catch (e) {
++            debug(e, this.device.name);
++        }
++    }
++
++    get _autoStop() {
++        return this._getSetting('auto-stop-speaker', false);
++    }
++
++    /**
++     * Measure the sound level while streaming and the `auto-stop-speaker`
++     * setting is on, and stop measuring otherwise.
++     */
++    _updateIdleWatch() {
++        if (this._streaming && this._streamSource !== null && this._autoStop)
++            this._startLevelWatch(this._streamSource);
++        else
++            this._stopLevelWatch();
++    }
++
++    /**
++     * Capture the streamed source a second time, as 16 kHz mono, only to look
++     * at its level.
++     *
++     * @param {string} source - The source the stream is captured from
++     */
++    _startLevelWatch(source) {
++        if (this._levelProc !== null)
++            return;
++
++        try {
++            const proc = new Gio.Subprocess({
++                argv: [
++                    'parec',
++                    '--raw',
++                    `--device=${source}`,
++                    '--format=s16le',
++                    '--rate=16000',
++                    '--channels=1',
++                    '--latency-msec=250',
++                    `--client-name=GSConnect (${this.device.name})`,
++                    '--stream-name=Silence detection',
++                ],
++                flags: Gio.SubprocessFlags.STDOUT_PIPE |
++                       Gio.SubprocessFlags.STDERR_SILENCE,
++            });
++            proc.init(null);
++
++            const cancellable = new Gio.Cancellable();
++            this._levelProc = proc;
++            this._levelCancellable = cancellable;
++
++            // Nothing has been heard yet, so the countdown starts now
++            this._idleTimer.idle();
++
++            this._readLevels(proc, cancellable)
++                .catch(e => debug(e, this.device.name));
++        } catch (e) {
++            debug(e, this.device.name);
++        }
++    }
++
++    _stopLevelWatch() {
++        this._idleTimer.stop();
++
++        if (this._levelCancellable !== null) {
++            this._levelCancellable.cancel();
++            this._levelCancellable = null;
++        }
++
++        if (this._levelProc !== null) {
++            try {
++                this._levelProc.force_exit();
++            } catch (e) {
++                debug(e, this.device.name);
++            }
++
++            this._levelProc = null;
++        }
++    }
++
++    /**
++     * Read the level capture. Any chunk with sound resets the countdown, a
++     * silent one lets it run.
++     *
++     * @param {Gio.Subprocess} proc - The level capture process
++     * @param {Gio.Cancellable} cancellable - Cancelled when watching stops
++     * @returns {Promise<void>} Resolves when the capture has ended
++     */
++    async _readLevels(proc, cancellable) {
++        const stdout = proc.get_stdout_pipe();
++        let low = -1;
++
++        try {
++            for (;;) {
++                const bytes = await new Promise((resolve, reject) => {
++                    stdout.read_bytes_async(
++                        8192,
++                        GLib.PRIORITY_LOW,
++                        cancellable,
++                        (stream, res) => {
++                            try {
++                                resolve(stream.read_bytes_finish(res));
++                            } catch (e) {
++                                reject(e);
++                            }
++                        }
++                    );
++                });
++
++                if (bytes.get_size() === 0)
++                    break;
++
++                // s16le samples, a chunk may end in the middle of one
++                const data = bytes.toArray();
++                let peak = 0;
++
++                for (let i = 0; i < data.length; i++) {
++                    if (low < 0) {
++                        low = data[i];
++                        continue;
++                    }
++
++                    const sample = ((data[i] << 8) | low) << 16 >> 16;
++                    low = -1;
++
++                    const level = sample < 0 ? -sample : sample;
++
++                    if (level > peak)
++                        peak = level;
++                }
++
++                if (peak > SILENCE_PEAK)
++                    this._idleTimer.busy();
++                else
++                    this._idleTimer.idle();
++            }
++        } catch (e) {
++            if (!e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
++                debug(e, this.device.name);
++        } finally {
++            // The capture ended by itself: the level is unknown, so never
++            // stop on the strength of it
++            if (this._levelProc === proc) {
++                this._levelProc = null;
++                this._levelCancellable = null;
++                this._idleTimer.stop();
++            }
++        }
++    }
++
++    /**
++     * Nothing was played for the whole period: stop streaming, the same as
++     * Stop Audio on Phone.
++     */
++    _onIdleTimeout() {
++        if (!this._streaming || !this._autoStop)
++            return;
++
++        this.device.showNotification({
++            id: 'audiostream-idle',
++            title: _('Audio Stream'),
++            body: _('Stopped because no sound was played for 10 minutes'),
++            icon: new Gio.ThemedIcon({name: 'audio-speakers-symbolic'}),
++        });
++
++        this.stopAudioStream();
++    }
++
++    _stopStream() {
++        const wasStreaming = this._streaming;
++        this._streaming = false;
++
++        this._streamSource = null;
++        this._stopLevelWatch();
++
++        // Always queue it when a stream was running: a switch may still be in
++        // flight, and _previousSink is only known once it gets there
++        if (wasStreaming || this._previousSink !== null)
++            this._restoreOutput().catch(e => debug(e, this.device.name));
++
++        // The virtual output only exists while streaming. Queued behind the
++        // restore, so the streams are moved back before the sink goes away
++        if (wasStreaming || this._sinkModule !== null)
++            this._unloadVirtualSink().catch(e => debug(e, this.device.name));
++
++        if (this._streamCancellable !== null) {
++            this._streamCancellable.cancel();
++            this._streamCancellable = null;
++        }
++
++        if (this._proc !== null) {
++            try {
++                this._proc.force_exit();
++            } catch (e) {
++                debug(e, this.device.name);
++            }
++
++            this._proc = null;
++        }
++
++        if (this._encProc !== null) {
++            try {
++                this._encProc.force_exit();
++            } catch (e) {
++                debug(e, this.device.name);
++            }
++
++            this._encProc = null;
++        }
++
++        this._updateActions();
++    }
++
++    destroy() {
++        this._codecSync.destroy();
++
++        if (this._autoStopChangedId) {
++            this.settings.disconnect(this._autoStopChangedId);
++            this._autoStopChangedId = 0;
++        }
++
++        this._stopStream();
++        this._unloadVirtualSink();
++        super.destroy();
++    }
++});
++
++export default AudioStreamPlugin;
+diff --git a/src/service/plugins/index.js b/src/service/plugins/index.js
+index 3d304a0..8420f30 100644
+--- a/src/service/plugins/index.js
++++ b/src/service/plugins/index.js
+@@ -2,11 +2,13 @@
+ //
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++import * as audiostream from './audiostream.js';
+ import * as battery from './battery.js';
+ import * as clipboard from './clipboard.js';
+ import * as connectivity_report from './connectivity_report.js';
+ import * as contacts from './contacts.js';
+ import * as findmyphone from './findmyphone.js';
++import * as micstream from './micstream.js';
+ import * as mousepad from './mousepad.js';
+ import * as mpris from './mpris.js';
+ import * as notification from './notification.js';
+@@ -20,11 +22,13 @@ import * as systemvolume from './systemvolume.js';
+ import * as telephony from './telephony.js';
+ 
+ export default {
++    audiostream,
+     battery,
+     clipboard,
+     connectivity_report,
+     contacts,
+     findmyphone,
++    micstream,
+     mousepad,
+     mpris,
+     notification,
+diff --git a/src/service/plugins/micstream.js b/src/service/plugins/micstream.js
+new file mode 100644
+index 0000000..9622ac2
+--- /dev/null
++++ b/src/service/plugins/micstream.js
+@@ -0,0 +1,924 @@
++// SPDX-FileCopyrightText: GSConnect Developers https://github.com/GSConnect
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++import Gio from 'gi://Gio';
++import GLib from 'gi://GLib';
++import GObject from 'gi://GObject';
++
++import Plugin from '../plugin.js';
++import IdleTimer from '../utils/idle.js';
++import * as Opus from '../utils/opus.js';
++
++
++export const Metadata = {
++    label: _('Phone Microphone'),
++    description: _('Use the device microphone as a microphone on this computer'),
++    id: 'org.gnome.Shell.Extensions.GSConnect.Plugin.MicStream',
++    incomingCapabilities: [
++        'kdeconnect.micstream',
++        'kdeconnect.micstream.codec',
++    ],
++    outgoingCapabilities: [
++        'kdeconnect.micstream.request',
++        'kdeconnect.micstream.codec',
++    ],
++    actions: {
++        startMicStream: {
++            label: _('Use Phone Microphone'),
++            icon_name: 'audio-input-microphone-symbolic',
++
++            parameter_type: null,
++            incoming: [],
++            outgoing: ['kdeconnect.micstream.request'],
++        },
++        stopMicStream: {
++            label: _('Stop Phone Microphone'),
++            icon_name: 'microphone-disabled-symbolic',
++
++            parameter_type: null,
++            incoming: [],
++            outgoing: ['kdeconnect.micstream.request'],
++        },
++    },
++};
++
++
++// How long to wait for the device to start recording after a request
++const REQUEST_TIMEOUT_SECONDS = 20;
++
++// How long the microphone may run without any app recording from it before
++// it is stopped (only if the `auto-stop-mic` setting is on)
++const IDLE_TIMEOUT_SECONDS = 10 * 60;
++
++
++/**
++ * MicStream Plugin
++ *
++ * Receives raw PCM recorded by the device microphone and exposes it to the
++ * desktop as a regular input device named "<device name> Microphone".
++ *
++ * The virtual microphone is a single `module-pipe-source` (supported by
++ * PulseAudio and pipewire-pulse) that reads raw PCM from a FIFO, and the
++ * received audio is written into that FIFO. Unlike a null sink + remap-source
++ * this creates no output device, so nothing extra shows up in the Output list
++ * of the sound settings and nothing can be played into the microphone by
++ * mistake (which is what caused echo). The source and the FIFO are named after
++ * the device id (gsconnect_phone_mic_<id>), so every paired device has its own
++ * microphone and one device never touches another one's.
++ *
++ * Protocol (custom, ignored by stock KDE Connect):
++ *
++ *   computer -> device  kdeconnect.micstream.request
++ *       body: {start: true, sampleRate: 48000, channels: 1}
++ *       asks the device to start recording. Android only allows this when the
++ *       app is visible or the user taps a notification, so the device may
++ *       need the user's confirmation.
++ *
++ *   computer -> device  kdeconnect.micstream.request  body: {stop: true}
++ *
++ *   device -> computer  kdeconnect.micstream
++ *       body: {sampleRate: 48000, channels: 1, encoding: 'pcm_s16le'}
++ *       payload: endless PCM stream (payloadSize = -1). The device may send
++ *       this without being asked, eg. from a button in its own UI.
++ *
++ *       With the device's `codec` setting on Opus (and a device that can
++ *       encode it) the body has encoding: 'opus' (always 48000 Hz) and the
++ *       payload is Opus, see utils/opus.js for the framing. It is decoded to
++ *       PCM here.
++ *
++ *   computer <-> device  kdeconnect.micstream.codec
++ *       body: {codec: 'pcm' | 'opus'} sets the `codec` setting on the other
++ *       side (so the setting is the same on both), {request: true} asks for
++ *       it. The computer asks when it connects, so the device's value wins.
++ *
++ * Nothing is created until the microphone is switched on (Use Phone
++ * Microphone) or the device starts streaming. The virtual microphone is
++ * removed again as soon as the stream ends, so it is never listed as an input
++ * while it is off.
++ *
++ * With the `auto-stop-mic` setting on, the microphone is stopped (the same as
++ * Stop Phone Microphone) when no app has recorded from the virtual microphone
++ * for 10 minutes. The recording clients are found by listening to `pactl
++ * subscribe` events, so nothing is polled, and nothing at all runs while the
++ * setting is off or the microphone is off.
++ *
++ * Requires `pactl` (Debian/Ubuntu: apt install pulseaudio-utils). Receiving
++ * Opus also needs GStreamer, see utils/opus.js.
++ */
++const MicStreamPlugin = GObject.registerClass({
++    GTypeName: 'GSConnectMicStreamPlugin',
++}, class MicStreamPlugin extends Plugin {
++
++    _init(device) {
++        super._init(device, 'micstream');
++
++        this._requested = false;
++        this._receiving = false;
++        this._receiveCancellable = null;
++        this._proc = null;
++
++        // Keeps the codec setting equal to the one on the device
++        this._codecSync = new Opus.CodecSync(
++            this,
++            'kdeconnect.micstream.codec'
++        );
++
++        // Ids of the pulse modules this plugin loaded (and must unload)
++        this._modules = [];
++
++        // Sample rate and channels the loaded module was created with. They
++        // are fixed when a pipe-source is loaded, so a stream in another
++        // format needs the module to be loaded again.
++        this._micFormat = null;
++
++        // Loading and unloading the virtual microphone must not overlap, eg.
++        // when it is switched off and straight back on
++        this._micChain = Promise.resolve();
++
++        // Gives up waiting for the device to start recording
++        this._requestTimeoutId = 0;
++
++        // Stops the microphone when no app has used it for a while
++        this._idleTimer = new IdleTimer(
++            IDLE_TIMEOUT_SECONDS,
++            () => this._onIdleTimeout().catch(e => debug(e, this.device.name))
++        );
++        this._usageProc = null;
++        this._usageCancellable = null;
++        this._usageCheckId = 0;
++        this._usageRetryId = 0;
++
++        if (this.settings) {
++            this._autoStopChangedId = this.settings.connect(
++                'changed::auto-stop-mic',
++                () => this._updateIdleWatch()
++            );
++        }
++    }
++
++    // Name of this device's virtual microphone in PulseAudio/PipeWire
++    get _sourceName() {
++        return `gsconnect_phone_mic_${this.device.id.replace(/\W+/g, '_')}`;
++    }
++
++    // Name of the null sink earlier versions created. It is never created
++    // any more, but a leftover one is removed.
++    get _legacySinkName() {
++        return `gsconnect_mic_sink_${this.device.id.replace(/\W+/g, '_')}`;
++    }
++
++    // The FIFO the server reads the microphone's audio from
++    get _fifoPath() {
++        return GLib.build_filenamev([
++            GLib.get_user_runtime_dir(),
++            `${this._sourceName}.pcm`,
++        ]);
++    }
++
++    get _sourceDescription() {
++        // Quotes would end the description early
++        return `${this.device.name} Microphone`.replace(/["\\]/g, '');
++    }
++
++    connected() {
++        super.connected();
++        this._updateActions();
++        this._codecSync.connected();
++
++        // A crashed or restarted shell leaves its virtual microphone behind
++        this._serializeMic(() => this._unloadStaleModules())
++            .catch(e => debug(e, this.device.name));
++    }
++
++    disconnected() {
++        this._requested = false;
++        this._clearRequestTimeout();
++        this._stopReceiving();
++        this._unloadVirtualMic();
++        super.disconnected();
++    }
++
++    handlePacket(packet) {
++        switch (packet.type) {
++            case 'kdeconnect.micstream.codec':
++                this._codecSync.handlePacket(packet);
++                break;
++
++            case 'kdeconnect.micstream':
++                this._handleStream(packet);
++                break;
++        }
++    }
++
++    _updateActions() {
++        const start = this.device.lookup_action('startMicStream');
++        const stop = this.device.lookup_action('stopMicStream');
++        const active = this._requested || this._receiving;
++
++        if (start !== null)
++            start.enabled = this.device.connected && !active;
++
++        if (stop !== null)
++            stop.enabled = this.device.connected && active;
++    }
++
++    _getSetting(key, fallback) {
++        try {
++            if (this.settings)
++                return this.settings.get_value(key).unpack();
++        } catch (e) {
++            debug(e, this.device.name);
++        }
++
++        return fallback;
++    }
++
++    /**
++     * Ask the device to start recording.
++     */
++    startMicStream() {
++        if (this._requested || this._receiving || !this.device.connected)
++            return;
++
++        this._requested = true;
++        this._updateActions();
++        this._startRequestTimeout();
++
++        this.device.sendPacket({
++            type: 'kdeconnect.micstream.request',
++            body: {
++                start: true,
++                sampleRate: this._getSetting('sample-rate', 48000),
++                channels: 1,
++            },
++        });
++
++        // Android may need a tap on the device before it starts recording
++        this.device.showNotification({
++            id: 'micstream-request',
++            title: _('Phone Microphone'),
++            body: _('If nothing happens, tap the KDE Connect notification on the device'),
++            icon: new Gio.ThemedIcon({name: 'audio-input-microphone-symbolic'}),
++        });
++    }
++
++    /**
++     * Stop receiving and tell the device to stop recording.
++     */
++    stopMicStream() {
++        if (!this._requested && !this._receiving)
++            return;
++
++        this._requested = false;
++        this._clearRequestTimeout();
++        this._stopReceiving();
++        this._unloadVirtualMic();
++        this.device.hideNotification('micstream-request');
++
++        try {
++            if (this.device.connected) {
++                this.device.sendPacket({
++                    type: 'kdeconnect.micstream.request',
++                    body: {stop: true},
++                });
++            }
++        } catch (e) {
++            debug(e, this.device.name);
++        }
++
++        this._updateActions();
++    }
++
++    /**
++     * Stop waiting for the device after a request. If the device never starts
++     * recording (eg. nobody tapped the notification) the switch goes back off.
++     */
++    _startRequestTimeout() {
++        this._clearRequestTimeout();
++
++        this._requestTimeoutId = GLib.timeout_add_seconds(
++            GLib.PRIORITY_DEFAULT,
++            REQUEST_TIMEOUT_SECONDS,
++            () => {
++                this._requestTimeoutId = 0;
++
++                if (this._requested && !this._receiving) {
++                    this._requested = false;
++                    this._updateActions();
++                    this.device.hideNotification('micstream-request');
++                    this.device.showNotification({
++                        id: 'micstream-timeout',
++                        title: _('Phone Microphone'),
++                        body: _('The device did not start the microphone'),
++                        icon: new Gio.ThemedIcon({name: 'audio-input-microphone-symbolic'}),
++                    });
++                }
++
++                return GLib.SOURCE_REMOVE;
++            }
++        );
++    }
++
++    _clearRequestTimeout() {
++        if (this._requestTimeoutId > 0) {
++            GLib.source_remove(this._requestTimeoutId);
++            this._requestTimeoutId = 0;
++        }
++    }
++
++    /**
++     * Run `task` once every earlier load/unload of the virtual microphone has
++     * finished.
++     *
++     * @param {Function} task - Async function to run
++     * @returns {Promise<*>} The task's result
++     */
++    _serializeMic(task) {
++        const result = this._micChain.then(task);
++
++        // A failing task must not block the ones queued behind it
++        this._micChain = result.catch(() => {});
++
++        return result;
++    }
++
++    /**
++     * Start pactl with its messages untranslated, some of its output is parsed.
++     *
++     * @param {string[]} args - Arguments for pactl
++     * @returns {Gio.Subprocess} The running process, stdout is a pipe
++     */
++    _spawnPactl(args) {
++        const launcher = new Gio.SubprocessLauncher({
++            flags: Gio.SubprocessFlags.STDOUT_PIPE |
++                   Gio.SubprocessFlags.STDERR_SILENCE,
++        });
++        launcher.setenv('LC_MESSAGES', 'C', true);
++        launcher.unsetenv('LANGUAGE');
++
++        return launcher.spawnv(['pactl', ...args]);
++    }
++
++    /**
++     * Run a pactl command and return its trimmed output.
++     *
++     * @param {string[]} args - Arguments for pactl
++     * @returns {Promise<string>} The command's stdout
++     */
++    async _pactl(args) {
++        const proc = this._spawnPactl(args);
++
++        const [stdout] = await proc.communicate_utf8_async(null, null);
++
++        if (!proc.get_successful())
++            throw new Error(`pactl ${args[0]} failed`);
++
++        return stdout.trim();
++    }
++
++    /**
++     * Create this device's microphone input, unless it already exists in the
++     * same format.
++     *
++     * @param {number} sampleRate - Sample rate of the incoming stream
++     * @param {number} channels - Channel count of the incoming stream
++     * @returns {Promise<void>} Resolves once the device is there
++     */
++    _ensureVirtualMic(sampleRate, channels) {
++        return this._serializeMic(() => this._loadVirtualMic(sampleRate, channels));
++    }
++
++    /**
++     * Unload the modules of this device's virtual microphone that this
++     * plugin did not load itself.
++     *
++     * After the shell crashed or restarted the old microphone is still there,
++     * but the module ids are lost, so it would never be unloaded. Find the
++     * modules by their names instead. The names belong to this device only,
++     * so another device's microphone is never matched.
++     *
++     * @returns {Promise<void>} Resolves once the leftovers are gone
++     */
++    async _unloadStaleModules() {
++        const out = await this._pactl(['list', 'short', 'modules']);
++        const modules = out.split('\n').filter(Boolean).map(line => line.split('\t'));
++
++        // The source comes first, the legacy source depends on the legacy sink
++        const wanted = [
++            ['module-pipe-source', `source_name=${this._sourceName}`],
++            ['module-remap-source', `source_name=${this._sourceName}`],
++            ['module-null-sink', `sink_name=${this._legacySinkName}`],
++        ];
++
++        for (const [moduleType, arg] of wanted) {
++            for (const [id, type, args = ''] of modules) {
++                // Ours is unloaded by _unloadVirtualMic()
++                if (type !== moduleType || this._modules.includes(id))
++                    continue;
++
++                if (!args.replace(/["']/g, '').split(/\s+/).includes(arg))
++                    continue;
++
++                try {
++                    await this._pactl(['unload-module', id]);
++                } catch (e) {
++                    debug(e, this.device.name);
++                }
++            }
++        }
++    }
++
++    async _loadVirtualMic(sampleRate, channels) {
++        const format = `${sampleRate}/${channels}`;
++        const sources = await this._pactl(['list', 'short', 'sources']);
++
++        // Already loaded by this plugin
++        if (this._modules.length > 0 &&
++            sources.split('\n').some(line => line.split('\t')[1] === this._sourceName)) {
++            if (this._micFormat === format)
++                return;
++
++            // The format of a pipe-source cannot be changed, load it again
++            await this._unloadModules();
++        }
++
++        // Anything else with these names is a leftover: remove it so the new
++        // module is ours and gets unloaded again
++        await this._unloadStaleModules();
++
++        const sourceId = await this._pactl([
++            'load-module', 'module-pipe-source',
++            `source_name=${this._sourceName}`,
++            `file="${this._fifoPath}"`,
++            'format=s16le',
++            `rate=${sampleRate}`,
++            `channels=${channels}`,
++            `source_properties=device.description="${this._sourceDescription}"`,
++        ]);
++        this._modules.push(sourceId);
++        this._micFormat = format;
++
++        await this._applyGain();
++    }
++
++    /**
++     * Raise the volume of the virtual microphone. The phone's microphone is
++     * often quiet, so the other side of a call hears it too softly at 100%.
++     * The `gain` setting is the volume in percent.
++     *
++     * @returns {Promise<void>} Resolves once the volume is set (or given up on)
++     */
++    async _applyGain() {
++        const gain = Math.max(50, Math.min(1000, this._getSetting('gain', 200)));
++
++        // The source can take a moment to show up after the module is loaded
++        for (let attempt = 0; attempt < 5; attempt++) {
++            try {
++                await this._pactl(['set-source-volume', this._sourceName, `${gain}%`]);
++                return;
++            } catch (e) {
++                if (attempt === 4) {
++                    debug(e, this.device.name);
++                    return;
++                }
++
++                await new Promise(resolve => {
++                    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
++                        resolve();
++                        return GLib.SOURCE_REMOVE;
++                    });
++                });
++            }
++        }
++    }
++
++    /**
++     * Remove this device's microphone input again.
++     *
++     * @returns {Promise<void>} Resolves once the device is gone
++     */
++    _unloadVirtualMic() {
++        return this._serializeMic(() => this._unloadModules());
++    }
++
++    /**
++     * Unload the modules this plugin loaded. Must only run inside
++     * `_serializeMic()`.
++     *
++     * @returns {Promise<void>} Resolves once the modules are gone
++     */
++    async _unloadModules() {
++        const ids = this._modules.splice(0).reverse();
++        this._micFormat = null;
++
++        for (const id of ids) {
++            try {
++                await this._pactl(['unload-module', id]);
++            } catch (e) {
++                debug(e, this.device.name);
++            }
++        }
++    }
++
++    /**
++     * Write an incoming mic stream into the virtual microphone.
++     *
++     * @param {Core.Packet} packet - A `kdeconnect.micstream` packet
++     */
++    async _handleStream(packet) {
++        if (!packet.hasPayload())
++            return;
++
++        const sampleRate = packet.body.sampleRate ?? 48000;
++        const channels = packet.body.channels ?? 1;
++
++        const encoding = packet.body.encoding ?? Opus.ENCODING_PCM;
++
++        if (encoding !== Opus.ENCODING_PCM && encoding !== Opus.ENCODING_OPUS) {
++            this.device.rejectTransfer(packet);
++            return;
++        }
++
++        const opus = encoding === Opus.ENCODING_OPUS;
++
++        // Opus needs GStreamer. Without it the stream cannot be played, so
++        // refuse it and tell the device to stop (the switch goes back off).
++        if (opus && !await Opus.isAvailable()) {
++            this.device.rejectTransfer(packet);
++            this._requested = false;
++            this._clearRequestTimeout();
++            this.device.hideNotification('micstream-request');
++
++            this.device.showNotification({
++                id: 'micstream-error',
++                title: _('Phone Microphone'),
++                body: _('The device sends Opus, which needs GStreamer ' +
++                        '(gst-launch-1.0 with the opus and rtp plugins). ' +
++                        'Install it, or set the microphone codec to PCM.'),
++                icon: new Gio.ThemedIcon({name: 'dialog-error-symbolic'}),
++            });
++
++            try {
++                if (this.device.connected) {
++                    this.device.sendPacket({
++                        type: 'kdeconnect.micstream.request',
++                        body: {stop: true},
++                    });
++                }
++            } catch (e) {
++                debug(e, this.device.name);
++            }
++
++            this._updateActions();
++            return;
++        }
++
++        // A new stream replaces the current one
++        this._stopReceiving();
++
++        this._requested = false;
++        this._clearRequestTimeout();
++        this._receiving = true;
++        const cancellable = new Gio.Cancellable();
++        this._receiveCancellable = cancellable;
++        this._updateActions();
++        this.device.hideNotification('micstream-request');
++
++        let proc = null;
++
++        try {
++            await this._ensureVirtualMic(sampleRate, channels);
++
++            // Copy the PCM stream into the microphone's FIFO. The server keeps
++            // the FIFO open, so this does not block. An Opus stream is
++            // decoded to PCM on the way.
++            const copy = opus
++                ? Opus.decoderArgv(channels)
++                : ['cat'];
++
++            proc = new Gio.Subprocess({
++                argv: [
++                    'sh', '-c', 'fifo=$1; shift; exec "$@" > "$fifo"', 'sh',
++                    this._fifoPath,
++                    ...copy,
++                ],
++                flags: Gio.SubprocessFlags.STDIN_PIPE,
++            });
++            proc.init(null);
++            this._proc = proc;
++
++            if (this._receiveCancellable === cancellable)
++                this._updateIdleWatch();
++
++            // The stream has no known length (payloadSize is -1), it ends when
++            // the device closes the payload connection or we cancel
++            await this.device.channel.download(
++                packet,
++                proc.get_stdin_pipe(),
++                cancellable
++            );
++        } catch (e) {
++            if (!e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
++                debug(e, this.device.name);
++
++            // The packet's payload was never fetched
++            if (proc === null)
++                this.device.rejectTransfer(packet);
++
++            if (e.message?.includes('No such file')) {
++                this.device.showNotification({
++                    id: 'micstream-error',
++                    title: _('Phone Microphone'),
++                    body: _('pactl was not found. Install pulseaudio-utils.'),
++                    icon: new Gio.ThemedIcon({name: 'dialog-error-symbolic'}),
++                });
++            }
++        } finally {
++            // A newer stream may already have replaced this one
++            if (this._receiveCancellable === cancellable) {
++                this._stopReceiving();
++
++                // The stream ended (the device stopped it, or the connection
++                // dropped): the microphone is off, so remove the input device
++                this._unloadVirtualMic();
++            } else if (proc !== null) {
++                proc.force_exit();
++            }
++        }
++    }
++
++    get _autoStop() {
++        return this._getSetting('auto-stop-mic', false);
++    }
++
++    /**
++     * Watch for apps using the microphone while it is on and the
++     * `auto-stop-mic` setting is on, and stop watching otherwise.
++     */
++    _updateIdleWatch() {
++        if (this._receiving && this._autoStop)
++            this._startUsageWatch();
++        else
++            this._stopUsageWatch();
++    }
++
++    /**
++     * Listen to the audio server's events: an app starting or stopping to
++     * record is a source-output appearing or disappearing. This costs nothing
++     * while no app records.
++     */
++    _startUsageWatch() {
++        if (this._usageProc !== null)
++            return;
++
++        try {
++            const proc = this._spawnPactl(['subscribe']);
++            const cancellable = new Gio.Cancellable();
++            const reader = new Gio.DataInputStream({
++                base_stream: proc.get_stdout_pipe(),
++            });
++
++            this._usageProc = proc;
++            this._usageCancellable = cancellable;
++
++            this._readUsageEvents(proc, reader, cancellable)
++                .catch(e => debug(e, this.device.name));
++        } catch (e) {
++            debug(e, this.device.name);
++            return;
++        }
++
++        // How things are right now is the starting point
++        this._checkUsage();
++    }
++
++    _stopUsageWatch() {
++        this._idleTimer.stop();
++
++        if (this._usageCheckId > 0) {
++            GLib.source_remove(this._usageCheckId);
++            this._usageCheckId = 0;
++        }
++
++        if (this._usageRetryId > 0) {
++            GLib.source_remove(this._usageRetryId);
++            this._usageRetryId = 0;
++        }
++
++        if (this._usageCancellable !== null) {
++            this._usageCancellable.cancel();
++            this._usageCancellable = null;
++        }
++
++        if (this._usageProc !== null) {
++            try {
++                this._usageProc.force_exit();
++            } catch (e) {
++                debug(e, this.device.name);
++            }
++
++            this._usageProc = null;
++        }
++    }
++
++    /**
++     * Read `pactl subscribe` and re-check the recording apps whenever a
++     * source-output changes.
++     *
++     * @param {Gio.Subprocess} proc - The `pactl subscribe` process
++     * @param {Gio.DataInputStream} reader - Its stdout
++     * @param {Gio.Cancellable} cancellable - Cancelled when watching stops
++     * @returns {Promise<void>} Resolves when the process has ended
++     */
++    async _readUsageEvents(proc, reader, cancellable) {
++        try {
++            for (;;) {
++                const [line] = await reader.read_line_async(
++                    GLib.PRIORITY_DEFAULT, cancellable);
++
++                if (line === null || line === undefined)
++                    break;
++
++                if (line.includes('source-output'))
++                    this._scheduleUsageCheck();
++            }
++        } catch (e) {
++            if (!e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
++                debug(e, this.device.name);
++        } finally {
++            // Ended by itself (eg. the audio server restarted), not because
++            // we stopped watching: try again a bit later
++            if (this._usageProc === proc) {
++                this._usageProc = null;
++                this._usageCancellable = null;
++
++                this._usageRetryId = GLib.timeout_add_seconds(
++                    GLib.PRIORITY_DEFAULT,
++                    5,
++                    () => {
++                        this._usageRetryId = 0;
++                        this._updateIdleWatch();
++
++                        return GLib.SOURCE_REMOVE;
++                    }
++                );
++            }
++        }
++    }
++
++    /**
++     * Events come in bursts, look at the apps once after they settled.
++     */
++    _scheduleUsageCheck() {
++        if (this._usageCheckId > 0)
++            GLib.source_remove(this._usageCheckId);
++
++        this._usageCheckId = GLib.timeout_add(
++            GLib.PRIORITY_DEFAULT,
++            500,
++            () => {
++                this._usageCheckId = 0;
++                this._checkUsage();
++
++                return GLib.SOURCE_REMOVE;
++            }
++        );
++    }
++
++    /**
++     * Start or reset the idle countdown depending on whether an app is
++     * recording from the virtual microphone.
++     *
++     * @returns {Promise<void>} Resolves once the timer is updated
++     */
++    async _checkUsage() {
++        const proc = this._usageProc;
++
++        if (proc === null)
++            return;
++
++        let inUse = true;
++
++        try {
++            inUse = await this._micInUse();
++        } catch (e) {
++            // When in doubt do not count down
++            debug(e, this.device.name);
++        }
++
++        // Watching was stopped or restarted in the meantime
++        if (this._usageProc !== proc)
++            return;
++
++        if (inUse)
++            this._idleTimer.busy();
++        else
++            this._idleTimer.idle();
++    }
++
++    /**
++     * Whether any app is recording from this device's virtual microphone.
++     * Level meters (the sound settings, volume control) do not count.
++     *
++     * @returns {Promise<boolean>} True if an app has the microphone open
++     */
++    async _micInUse() {
++        const sources = await this._pactl(['list', 'short', 'sources']);
++        const ours = sources.split('\n').filter(Boolean)
++            .map(line => line.split('\t'))
++            .find(row => row[1] === this._sourceName)?.[0];
++
++        // Not there (yet): nothing to judge
++        if (ours === undefined)
++            return true;
++
++        const out = await this._pactl(['list', 'source-outputs']);
++
++        for (const block of out.split(/\n(?=Source Output #)/)) {
++            if (block.match(/^\s*Source:\s*(\d+)\s*$/m)?.[1] !== ours)
++                continue;
++
++            if (/media\.name = "peak detect"/i.test(block))
++                continue;
++
++            return true;
++        }
++
++        return false;
++    }
++
++    /**
++     * No app used the microphone for the whole period: stop it, the same as
++     * Stop Phone Microphone.
++     */
++    async _onIdleTimeout() {
++        if (!this._receiving || !this._autoStop)
++            return;
++
++        // The events may have been missed, look once more before stopping
++        let inUse = true;
++
++        try {
++            inUse = await this._micInUse();
++        } catch (e) {
++            debug(e, this.device.name);
++        }
++
++        if (!this._receiving || !this._autoStop)
++            return;
++
++        if (inUse) {
++            this._idleTimer.busy();
++            return;
++        }
++
++        this.device.showNotification({
++            id: 'micstream-idle',
++            title: _('Phone Microphone'),
++            body: _('Stopped because no app used the microphone for 10 minutes'),
++            icon: new Gio.ThemedIcon({name: 'audio-input-microphone-symbolic'}),
++        });
++
++        this.stopMicStream();
++    }
++
++    _stopReceiving() {
++        this._receiving = false;
++        this._stopUsageWatch();
++
++        if (this._receiveCancellable !== null) {
++            this._receiveCancellable.cancel();
++            this._receiveCancellable = null;
++        }
++
++        if (this._proc !== null) {
++            try {
++                this._proc.force_exit();
++            } catch (e) {
++                debug(e, this.device.name);
++            }
++
++            this._proc = null;
++        }
++
++        this._updateActions();
++    }
++
++    destroy() {
++        this._codecSync.destroy();
++
++        if (this._autoStopChangedId) {
++            this.settings.disconnect(this._autoStopChangedId);
++            this._autoStopChangedId = 0;
++        }
++
++        this._requested = false;
++        this._clearRequestTimeout();
++        this._stopReceiving();
++        this._unloadVirtualMic();
++        super.destroy();
++    }
++});
++
++export default MicStreamPlugin;
+diff --git a/src/service/utils/idle.js b/src/service/utils/idle.js
+new file mode 100644
+index 0000000..8125bf4
+--- /dev/null
++++ b/src/service/utils/idle.js
+@@ -0,0 +1,67 @@
++// SPDX-FileCopyrightText: GSConnect Developers https://github.com/GSConnect
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++import GLib from 'gi://GLib';
++
++
++/**
++ * A one-shot timer that fires after a period of uninterrupted idleness.
++ *
++ * Call idle() when nothing is happening and busy() when something is. The
++ * callback runs once, after `seconds` seconds without a busy() in between.
++ * Nothing is scheduled while the timer is not idle, so the cost of an unused
++ * or busy timer is zero.
++ */
++export default class IdleTimer {
++
++    /**
++     * @param {number} seconds - How long to stay idle before `onIdle` runs
++     * @param {Function} onIdle - Called once when the idle period is over
++     */
++    constructor(seconds, onIdle) {
++        this._seconds = seconds;
++        this._onIdle = onIdle;
++        this._id = 0;
++    }
++
++    get running() {
++        return this._id > 0;
++    }
++
++    /**
++     * Nothing is happening: start counting, unless already counting.
++     */
++    idle() {
++        if (this._id > 0)
++            return;
++
++        this._id = GLib.timeout_add_seconds(
++            GLib.PRIORITY_DEFAULT,
++            this._seconds,
++            () => {
++                this._id = 0;
++                this._onIdle();
++
++                return GLib.SOURCE_REMOVE;
++            }
++        );
++    }
++
++    /**
++     * Something is happening: forget the time that has passed.
++     */
++    busy() {
++        this.stop();
++    }
++
++    /**
++     * Cancel the timer.
++     */
++    stop() {
++        if (this._id > 0) {
++            GLib.source_remove(this._id);
++            this._id = 0;
++        }
++    }
++}
+diff --git a/src/service/utils/opus.js b/src/service/utils/opus.js
+new file mode 100644
+index 0000000..a2c5104
+--- /dev/null
++++ b/src/service/utils/opus.js
+@@ -0,0 +1,247 @@
++// SPDX-FileCopyrightText: GSConnect Developers https://github.com/GSConnect
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++import Gio from 'gi://Gio';
++
++/**
++ * Opus support for the audio stream plugins.
++ *
++ * An Opus stream has no container, it uses the framing of RFC 4571: every
++ * 20 ms Opus packet is an RTP packet (payload type 96, 48000 Hz clock),
++ * preceded by its length as a 16 bit big endian number. Opus always runs at
++ * 48000 Hz here.
++ *
++ * The encoding and decoding is done by `gst-launch-1.0` (GStreamer), with
++ * raw PCM on stdin and framed Opus on stdout, or the other way round. So
++ * plugin code only has to connect pipes, the same as for PCM. GStreamer is
++ * only needed while Opus is used (Debian/Ubuntu: gstreamer1.0-tools,
++ * gstreamer1.0-plugins-base and gstreamer1.0-plugins-good).
++ */
++
++export const SAMPLE_RATE = 48000;
++
++export const CODEC_PCM = 'pcm';
++export const CODEC_OPUS = 'opus';
++
++export const ENCODING_PCM = 'pcm_s16le';
++export const ENCODING_OPUS = 'opus';
++
++// What the pipelines below need
++const ELEMENTS = [
++    'rawaudioparse', 'audioconvert', 'opusenc', 'rtpopuspay', 'rtpstreampay',
++    'rtpstreamdepay', 'rtpopusdepay', 'opusdec',
++];
++
++export const MISSING_MESSAGE = _('Opus needs GStreamer (gst-launch-1.0 with ' +
++    'the opus and rtp plugins). Using PCM instead.');
++
++
++/**
++ * Make sure a codec setting holds a known value.
++ *
++ * @param {string} value - The value of a `codec` setting
++ * @returns {string} `CODEC_OPUS` or `CODEC_PCM`
++ */
++export function normalizeCodec(value) {
++    return value === CODEC_OPUS ? CODEC_OPUS : CODEC_PCM;
++}
++
++
++let _available = false;
++
++/**
++ * Check that GStreamer and the elements for Opus are installed. A positive
++ * answer is remembered, a negative one is checked again next time, so
++ * installing the packages works without restarting the service.
++ *
++ * @returns {Promise<boolean>} Whether Opus can be used
++ */
++export async function isAvailable() {
++    if (_available)
++        return true;
++
++    try {
++        const proc = new Gio.Subprocess({
++            argv: [
++                'sh', '-c',
++                'command -v gst-launch-1.0 >/dev/null || exit 1; ' +
++                'for e in "$@"; do gst-inspect-1.0 --exists "$e" || exit 1; done',
++                'sh', ...ELEMENTS,
++            ],
++            flags: Gio.SubprocessFlags.STDOUT_SILENCE |
++                   Gio.SubprocessFlags.STDERR_SILENCE,
++        });
++        proc.init(null);
++
++        await proc.wait_check_async(null);
++        _available = true;
++    } catch {
++        _available = false;
++    }
++
++    return _available;
++}
++
++
++/**
++ * The command that turns raw PCM (signed 16 bit little endian, 48000 Hz) on
++ * stdin into framed Opus on stdout.
++ *
++ * @param {number} channels - Number of channels, 1 or 2
++ * @param {number} bitrate - Bitrate in bits per second
++ * @returns {string[]} The command
++ */
++export function encoderArgv(channels, bitrate) {
++    return [
++        'gst-launch-1.0', '-q',
++        'fdsrc', 'fd=0', '!',
++        // Reads from a pipe can end anywhere, this keeps whole frames
++        'rawaudioparse', 'use-sink-caps=false', 'format=pcm',
++        'pcm-format=s16le', `sample-rate=${SAMPLE_RATE}`,
++        `num-channels=${channels}`, '!',
++        'audioconvert', '!',
++        'opusenc', `bitrate=${bitrate}`, 'frame-size=20',
++        'audio-type=generic', '!',
++        'rtpopuspay', '!',
++        'rtpstreampay', '!',
++        'fdsink', 'fd=1', 'sync=false',
++    ];
++}
++
++
++/**
++ * The command that turns framed Opus on stdin into raw PCM (signed 16 bit
++ * little endian, 48000 Hz) on stdout.
++ *
++ * @param {number} channels - Number of channels of the PCM, 1 or 2
++ * @returns {string[]} The command
++ */
++export function decoderArgv(channels) {
++    return [
++        'gst-launch-1.0', '-q',
++        'fdsrc', 'fd=0', '!',
++        'application/x-rtp-stream', '!',
++        'rtpstreamdepay', '!',
++        'application/x-rtp,media=audio,clock-rate=48000,encoding-name=OPUS,payload=96', '!',
++        'rtpopusdepay', '!',
++        'opusdec', '!',
++        'audioconvert', '!',
++        `audio/x-raw,format=S16LE,rate=${SAMPLE_RATE},channels=${channels}`, '!',
++        'fdsink', 'fd=1', 'sync=false',
++    ];
++}
++
++
++/**
++ * Keeps the `codec` setting of a plugin equal on the computer and on the
++ * device: a change made here is sent over, a change made on the device is
++ * stored here (and the preferences window follows, it is bound to the
++ * setting). When the computer connects it asks for the device's value, so the
++ * value on the device wins then.
++ *
++ * Packet body: `codec` ('pcm' or 'opus') sets the value, `request: true` asks
++ * for it.
++ */
++export class CodecSync {
++
++    /**
++     * @param {object} plugin - The plugin with the `codec` setting
++     * @param {string} packetType - The packet type that carries the setting
++     */
++    constructor(plugin, packetType) {
++        this._plugin = plugin;
++        this._type = packetType;
++
++        // The value the device is known to have, so a value that came from
++        // it is not sent back
++        this._peerCodec = null;
++
++        this._changedId = 0;
++
++        if (plugin.settings) {
++            this._changedId = plugin.settings.connect(
++                'changed::codec',
++                () => this._onChanged()
++            );
++        }
++    }
++
++    /**
++     * The codec to use for the stream this computer sends or receives.
++     *
++     * @returns {string} `CODEC_OPUS` or `CODEC_PCM`
++     */
++    get codec() {
++        try {
++            if (this._plugin.settings)
++                return normalizeCodec(this._plugin.settings.get_string('codec'));
++        } catch (e) {
++            debug(e, this._plugin.device.name);
++        }
++
++        return CODEC_PCM;
++    }
++
++    /**
++     * Ask the device for its value. Call when the device connects.
++     */
++    connected() {
++        this._peerCodec = null;
++        this._send({request: true});
++    }
++
++    /**
++     * Handle a codec packet.
++     *
++     * @param {object} packet - A packet of the codec type
++     */
++    handlePacket(packet) {
++        if (packet.type !== this._type || !this._plugin.settings)
++            return;
++
++        if (packet.body.request) {
++            this._peerCodec = this.codec;
++            this._send({codec: this.codec});
++            return;
++        }
++
++        const codec = packet.body.codec;
++
++        if (codec !== CODEC_PCM && codec !== CODEC_OPUS)
++            return;
++
++        this._peerCodec = codec;
++
++        if (codec !== this.codec)
++            this._plugin.settings.set_string('codec', codec);
++    }
++
++    _onChanged() {
++        if (this.codec === this._peerCodec)
++            return;
++
++        this._peerCodec = this.codec;
++        this._send({codec: this.codec});
++    }
++
++    _send(body) {
++        try {
++            if (this._plugin.device.connected) {
++                this._plugin.device.sendPacket({
++                    type: this._type,
++                    body: body,
++                });
++            }
++        } catch (e) {
++            debug(e, this._plugin.device.name);
++        }
++    }
++
++    destroy() {
++        if (this._changedId) {
++            this._plugin.settings.disconnect(this._changedId);
++            this._changedId = 0;
++        }
++    }
++}

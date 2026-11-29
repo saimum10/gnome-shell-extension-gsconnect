@@ -62,7 +62,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
       <default>{}</default>
     </key>
     <key name="menu-actions" type="as">
-      <default>["sms", "ring", "mount", "commands", "share", "keyboard"]</default>
+      <default>["sms", "ring", "mount", "commands", "share", "keyboard", "startAudioStream", "stopAudioStream", "startMicStream", "stopMicStream"]</default>
     </key>
     <key name="name" type="s">
       <default>""</default>
@@ -90,6 +90,42 @@ SPDX-License-Identifier: GPL-2.0-or-later
     </key>
   </schema>
 
+  <schema id="org.gnome.Shell.Extensions.GSConnect.Plugin.AudioStream">
+    <key name="virtual-sink" type="b">
+      <default>true</default>
+      <summary>Create a virtual speaker output</summary>
+      <description>While the speaker is switched on, create an output named after the device that shows up in the sound settings. Audio played on it is only heard on the device. It is removed again when the speaker is switched off.</description>
+    </key>
+    <key name="switch-output" type="b">
+      <default>true</default>
+      <summary>Switch the default output while streaming</summary>
+      <description>While streaming, make the virtual speaker the default output and move playing streams to it. The previous output is restored afterwards. Needs the virtual speaker output.</description>
+    </key>
+    <key name="source" type="s">
+      <default>"@DEFAULT_MONITOR@"</default>
+      <summary>Audio source to stream</summary>
+      <description>PulseAudio/PipeWire source name passed to parec when the virtual speaker output is disabled or unavailable. The default streams whatever the default output is playing.</description>
+    </key>
+    <key name="sample-rate" type="i">
+      <default>48000</default>
+      <summary>Sample rate</summary>
+      <description>Sample rate in Hz of the PCM stream sent to the device.</description>
+    </key>
+    <key name="codec" type="s">
+      <choices>
+        <choice value="pcm"/>
+        <choice value="opus"/>
+      </choices>
+      <default>"pcm"</default>
+      <summary>Codec of the speaker stream</summary>
+      <description>pcm sends uncompressed audio, opus sends compressed audio (less data, needs GStreamer on this computer). Opus always runs at 48000 Hz. The setting is kept equal to the one on the device.</description>
+    </key>
+    <key name="auto-stop-speaker" type="b">
+      <default>false</default>
+      <summary>Stop the device speaker when unused</summary>
+      <description>Stop streaming audio to the device (the same as Stop Audio on Phone) when no sound has gone through it for 10 minutes. Counted separately from the microphone.</description>
+    </key>
+  </schema>
   <schema id="org.gnome.Shell.Extensions.GSConnect.Plugin.Battery">
     <key name="send-statistics" type="b">
       <default>false</default>
@@ -142,6 +178,33 @@ SPDX-License-Identifier: GPL-2.0-or-later
     </key>
     <key name="applications" type="s">
       <default>'{}'</default>
+    </key>
+  </schema>
+  <schema id="org.gnome.Shell.Extensions.GSConnect.Plugin.MicStream">
+    <key name="sample-rate" type="i">
+      <default>48000</default>
+      <summary>Sample rate</summary>
+      <description>Sample rate in Hz requested from the device when recording starts.</description>
+    </key>
+    <key name="codec" type="s">
+      <choices>
+        <choice value="pcm"/>
+        <choice value="opus"/>
+      </choices>
+      <default>"pcm"</default>
+      <summary>Codec of the microphone stream</summary>
+      <description>pcm receives uncompressed audio, opus receives compressed audio (less data, needs GStreamer on this computer and Android 10 or newer on the device). Opus always runs at 48000 Hz. The setting is kept equal to the one on the device.</description>
+    </key>
+    <key name="gain" type="i">
+      <default>200</default>
+      <range min="50" max="1000"/>
+      <summary>Microphone volume</summary>
+      <description>Volume of the virtual microphone in percent, applied when the microphone is switched on. Raise it if the device microphone is too quiet.</description>
+    </key>
+    <key name="auto-stop-mic" type="b">
+      <default>false</default>
+      <summary>Stop the device microphone when unused</summary>
+      <description>Stop the device microphone (the same as Stop Phone Microphone) when no app has recorded from it for 10 minutes. Counted separately from the speaker.</description>
     </key>
   </schema>
   <schema id="org.gnome.Shell.Extensions.GSConnect.Plugin.Ping"/>

@@ -315,6 +315,244 @@ SPDX-License-Identifier: GPL-2.0-or-later
                                 </accessibility>
                               </object>
                             </child>
+                            <child>
+                              <object class="GtkListBoxRow" id="speaker-auto-stop">
+                                <property name="height_request">56</property>
+                                <property name="visible">True</property>
+                                <property name="can_focus">True</property>
+                                <property name="selectable">False</property>
+                                <property name="tooltip_text" translatable="yes">Stops playing audio on the phone when no sound has gone through it for 10 minutes</property>
+                                <child>
+                                  <object class="GtkGrid">
+                                    <property name="visible">True</property>
+                                    <property name="can_focus">False</property>
+                                    <property name="margin_start">12</property>
+                                    <property name="margin_end">12</property>
+                                    <property name="column_spacing">12</property>
+                                    <child>
+                                      <object class="GtkLabel" id="speaker-auto-stop-label">
+                                        <property name="visible">True</property>
+                                        <property name="can_focus">False</property>
+                                        <property name="halign">start</property>
+                                        <property name="valign">center</property>
+                                        <property name="hexpand">True</property>
+                                        <property name="vexpand">True</property>
+                                        <property name="label" translatable="yes">Stop phone speaker if unused for 10 min</property>
+                                        <accessibility>
+                                          <relation type="label-for" target="speaker-auto-stop"/>
+                                          <relation type="label-for" target="speaker-auto-stop-switch"/>
+                                        </accessibility>
+                                      </object>
+                                      <packing>
+                                        <property name="left_attach">0</property>
+                                        <property name="top_attach">0</property>
+                                      </packing>
+                                    </child>
+                                    <child>
+                                      <object class="GtkSwitch" id="speaker-auto-stop-switch">
+                                        <property name="visible">True</property>
+                                        <property name="can_focus">True</property>
+                                        <property name="halign">end</property>
+                                        <property name="valign">center</property>
+                                        <property name="action_name">settings.auto-stop-speaker</property>
+                                        <accessibility>
+                                          <relation type="controlled-by" target="speaker-auto-stop"/>
+                                          <relation type="labelled-by" target="speaker-auto-stop-label"/>
+                                        </accessibility>
+                                      </object>
+                                      <packing>
+                                        <property name="left_attach">1</property>
+                                        <property name="top_attach">0</property>
+                                      </packing>
+                                    </child>
+                                  </object>
+                                </child>
+                                <accessibility>
+                                  <relation type="controller-for" target="speaker-auto-stop-switch"/>
+                                  <relation type="labelled-by" target="speaker-auto-stop-label"/>
+                                </accessibility>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="GtkListBoxRow" id="speaker-codec">
+                                <property name="height_request">56</property>
+                                <property name="visible">True</property>
+                                <property name="can_focus">True</property>
+                                <property name="selectable">False</property>
+                                <property name="tooltip_text" translatable="yes">PCM is uncompressed. Opus is compressed and uses less data, but needs GStreamer on this computer. The setting is the same on the phone.</property>
+                                <child>
+                                  <object class="GtkGrid">
+                                    <property name="visible">True</property>
+                                    <property name="can_focus">False</property>
+                                    <property name="margin_start">12</property>
+                                    <property name="margin_end">12</property>
+                                    <property name="column_spacing">12</property>
+                                    <child>
+                                      <object class="GtkLabel" id="speaker-codec-label">
+                                        <property name="visible">True</property>
+                                        <property name="can_focus">False</property>
+                                        <property name="halign">start</property>
+                                        <property name="valign">center</property>
+                                        <property name="hexpand">True</property>
+                                        <property name="vexpand">True</property>
+                                        <property name="label" translatable="yes">Phone speaker codec</property>
+                                        <accessibility>
+                                          <relation type="label-for" target="speaker-codec"/>
+                                          <relation type="label-for" target="speaker-codec-combo"/>
+                                        </accessibility>
+                                      </object>
+                                      <packing>
+                                        <property name="left_attach">0</property>
+                                        <property name="top_attach">0</property>
+                                      </packing>
+                                    </child>
+                                    <child>
+                                      <object class="GtkComboBoxText" id="speaker-codec-combo">
+                                        <property name="visible">True</property>
+                                        <property name="can_focus">True</property>
+                                        <property name="halign">end</property>
+                                        <property name="valign">center</property>
+                                        <items>
+                                          <item id="pcm">PCM</item>
+                                          <item id="opus">Opus</item>
+                                        </items>
+                                        <accessibility>
+                                          <relation type="controlled-by" target="speaker-codec"/>
+                                          <relation type="labelled-by" target="speaker-codec-label"/>
+                                        </accessibility>
+                                      </object>
+                                      <packing>
+                                        <property name="left_attach">1</property>
+                                        <property name="top_attach">0</property>
+                                      </packing>
+                                    </child>
+                                  </object>
+                                </child>
+                                <accessibility>
+                                  <relation type="controller-for" target="speaker-codec-combo"/>
+                                  <relation type="labelled-by" target="speaker-codec-label"/>
+                                </accessibility>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="GtkListBoxRow" id="mic-auto-stop">
+                                <property name="height_request">56</property>
+                                <property name="visible">True</property>
+                                <property name="can_focus">True</property>
+                                <property name="selectable">False</property>
+                                <property name="tooltip_text" translatable="yes">Stops the phone microphone when no app has used it for 10 minutes</property>
+                                <child>
+                                  <object class="GtkGrid">
+                                    <property name="visible">True</property>
+                                    <property name="can_focus">False</property>
+                                    <property name="margin_start">12</property>
+                                    <property name="margin_end">12</property>
+                                    <property name="column_spacing">12</property>
+                                    <child>
+                                      <object class="GtkLabel" id="mic-auto-stop-label">
+                                        <property name="visible">True</property>
+                                        <property name="can_focus">False</property>
+                                        <property name="halign">start</property>
+                                        <property name="valign">center</property>
+                                        <property name="hexpand">True</property>
+                                        <property name="vexpand">True</property>
+                                        <property name="label" translatable="yes">Stop phone microphone if unused for 10 min</property>
+                                        <accessibility>
+                                          <relation type="label-for" target="mic-auto-stop"/>
+                                          <relation type="label-for" target="mic-auto-stop-switch"/>
+                                        </accessibility>
+                                      </object>
+                                      <packing>
+                                        <property name="left_attach">0</property>
+                                        <property name="top_attach">0</property>
+                                      </packing>
+                                    </child>
+                                    <child>
+                                      <object class="GtkSwitch" id="mic-auto-stop-switch">
+                                        <property name="visible">True</property>
+                                        <property name="can_focus">True</property>
+                                        <property name="halign">end</property>
+                                        <property name="valign">center</property>
+                                        <property name="action_name">settings.auto-stop-mic</property>
+                                        <accessibility>
+                                          <relation type="controlled-by" target="mic-auto-stop"/>
+                                          <relation type="labelled-by" target="mic-auto-stop-label"/>
+                                        </accessibility>
+                                      </object>
+                                      <packing>
+                                        <property name="left_attach">1</property>
+                                        <property name="top_attach">0</property>
+                                      </packing>
+                                    </child>
+                                  </object>
+                                </child>
+                                <accessibility>
+                                  <relation type="controller-for" target="mic-auto-stop-switch"/>
+                                  <relation type="labelled-by" target="mic-auto-stop-label"/>
+                                </accessibility>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="GtkListBoxRow" id="mic-codec">
+                                <property name="height_request">56</property>
+                                <property name="visible">True</property>
+                                <property name="can_focus">True</property>
+                                <property name="selectable">False</property>
+                                <property name="tooltip_text" translatable="yes">PCM is uncompressed. Opus is compressed and uses less data, but needs GStreamer on this computer and Android 10 or newer on the phone. The setting is the same on the phone.</property>
+                                <child>
+                                  <object class="GtkGrid">
+                                    <property name="visible">True</property>
+                                    <property name="can_focus">False</property>
+                                    <property name="margin_start">12</property>
+                                    <property name="margin_end">12</property>
+                                    <property name="column_spacing">12</property>
+                                    <child>
+                                      <object class="GtkLabel" id="mic-codec-label">
+                                        <property name="visible">True</property>
+                                        <property name="can_focus">False</property>
+                                        <property name="halign">start</property>
+                                        <property name="valign">center</property>
+                                        <property name="hexpand">True</property>
+                                        <property name="vexpand">True</property>
+                                        <property name="label" translatable="yes">Phone microphone codec</property>
+                                        <accessibility>
+                                          <relation type="label-for" target="mic-codec"/>
+                                          <relation type="label-for" target="mic-codec-combo"/>
+                                        </accessibility>
+                                      </object>
+                                      <packing>
+                                        <property name="left_attach">0</property>
+                                        <property name="top_attach">0</property>
+                                      </packing>
+                                    </child>
+                                    <child>
+                                      <object class="GtkComboBoxText" id="mic-codec-combo">
+                                        <property name="visible">True</property>
+                                        <property name="can_focus">True</property>
+                                        <property name="halign">end</property>
+                                        <property name="valign">center</property>
+                                        <items>
+                                          <item id="pcm">PCM</item>
+                                          <item id="opus">Opus</item>
+                                        </items>
+                                        <accessibility>
+                                          <relation type="controlled-by" target="mic-codec"/>
+                                          <relation type="labelled-by" target="mic-codec-label"/>
+                                        </accessibility>
+                                      </object>
+                                      <packing>
+                                        <property name="left_attach">1</property>
+                                        <property name="top_attach">0</property>
+                                      </packing>
+                                    </child>
+                                  </object>
+                                </child>
+                                <accessibility>
+                                  <relation type="controller-for" target="mic-codec-combo"/>
+                                  <relation type="labelled-by" target="mic-codec-label"/>
+                                </accessibility>
+                              </object>
+                            </child>
                             <accessibility>
                               <relation type="labelled-by" target="desktop-list-label"/>
                             </accessibility>

@@ -1,0 +1,89 @@
+# SPDX-FileCopyrightText: GSConnect Developers https://github.com/GSConnect
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+# Adds the extension zip to a new GitHub Release. Run it by hand:
+#
+#   Actions -> Release -> Run workflow
+#
+# It checks the latest commit of the selected branch. If any workflow of that
+# commit is still running or did not succeed, it stops and nothing is
+# released. Otherwise it takes the zip built by "Build extension", creates the
+# tag build-YYYYMMDD (build-YYYYMMDD-HHMM if that tag already exists) and
+# attaches the zip to a release for it.
+
+name: Release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      SHA: ${{ github.sha }}
+    steps:
+      - name: Check that all workflows succeeded
+        id: check
+        run: |
+          runs=$(gh api "repos/$GH_REPO/actions/runs?head_sha=$SHA&per_page=100")
+
+          # Latest run of every workflow for this commit, without this one
+          latest=$(jq --arg self "${{ github.run_id }}" '[.workflow_runs[]
+            | select((.id | tostring) != $self)]
+            | group_by(.workflow_id)
+            | map(max_by(.created_at))' <<< "$runs")
+
+          pending=$(jq -r '[.[] | select(.status != "completed") | .name]
+            | join(", ")' <<< "$latest")
+          failed=$(jq -r '[.[] | select(.status == "completed")
+            | select(.conclusion | IN("success", "skipped", "neutral") | not)
+            | .name] | join(", ")' <<< "$latest")
+
+          if [ -n "$pending" ]; then
+            echo "::error::Still running: $pending. Run this again when they are done."
+            exit 1
+          fi
+
+          if [ -n "$failed" ]; then
+            echo "::error::Did not succeed: $failed"
+            exit 1
+          fi
+
+          build_run=$(jq -r '[.[] | select(.name == "Build extension"
+            and .conclusion == "success")] | first | .id // empty' <<< "$latest")
+
+          if [ -z "$build_run" ]; then
+            echo "::error::No successful 'Build extension' run for $SHA"
+            exit 1
+          fi
+
+          tag="build-$(date -u +%Y%m%d)"
+          if gh api "repos/$GH_REPO/git/ref/tags/$tag" --silent 2>/dev/null; then
+            tag="$tag-$(date -u +%H%M)"
+          fi
+
+          echo "build_run=$build_run" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Download extension zip
+        uses: actions/download-artifact@v5
+        with:
+          name: gsconnect-audiostream-extension
+          run-id: ${{ steps.check.outputs.build_run }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish release
+        run: |
+          gh release create "${{ steps.check.outputs.tag }}" \
+            gsconnect@andyholmes.github.io.zip \
+            --target "$SHA" \
+            --title "${{ steps.check.outputs.tag }}" \
+            --generate-notes

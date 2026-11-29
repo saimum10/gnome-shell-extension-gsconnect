@@ -266,6 +266,8 @@ export const Panel = GObject.registerClass({
         // Sharing
         'sharing', 'sharing-page',
         'desktop-list', 'clipboard', 'clipboard-sync', 'mousepad', 'mpris', 'systemvolume',
+        'speaker-auto-stop', 'mic-auto-stop',
+        'speaker-codec', 'speaker-codec-combo', 'mic-codec', 'mic-codec-combo',
         'share', 'share-list', 'receive-files', 'receive-directory',
         'links', 'links-list', 'launch-urls',
 
@@ -446,6 +448,16 @@ export const Panel = GObject.registerClass({
         this.actions.add_action(settings.create_action('custom-battery-notification-value'));
         this.actions.add_action(settings.create_action('full-battery-notification'));
 
+        settings = this.pluginSettings('audiostream');
+        this.actions.add_action(settings.create_action('auto-stop-speaker'));
+        settings.bind('codec', this.speaker_codec_combo, 'active-id',
+            Gio.SettingsBindFlags.DEFAULT);
+
+        settings = this.pluginSettings('micstream');
+        this.actions.add_action(settings.create_action('auto-stop-mic'));
+        settings.bind('codec', this.mic_codec_combo, 'active-id',
+            Gio.SettingsBindFlags.DEFAULT);
+
         settings = this.pluginSettings('clipboard');
         this.actions.add_action(settings.create_action('send-content'));
         this.actions.add_action(settings.create_action('receive-content'));
@@ -518,6 +530,8 @@ export const Panel = GObject.registerClass({
             row.visible = this.get_outgoing_supported(`${name}.request`);
         });
 
+        this._updateAudioRows();
+
         // Separators & Sorting
         this.desktop_list.set_header_func(rowSeparators);
 
@@ -535,6 +549,22 @@ export const Panel = GObject.registerClass({
         // Continue focus chain between lists
         this.desktop_list.next = this.share_list;
         this.share_list.prev = this.desktop_list;
+    }
+
+    /**
+     * The auto-stop switches and codec choices only make sense while the
+     * matching plugin is supported by the device (a custom protocol, stock
+     * KDE Connect has none of it) and not disabled.
+     */
+    _updateAudioRows() {
+        const supported = this.settings.get_strv('supported-plugins');
+        const disabled = this.settings.get_strv('disabled-plugins');
+        const active = name => supported.includes(name) && !disabled.includes(name);
+
+        this.speaker_auto_stop.visible = active('audiostream');
+        this.speaker_codec.visible = active('audiostream');
+        this.mic_auto_stop.visible = active('micstream');
+        this.mic_codec.visible = active('micstream');
     }
 
     _onReceiveDirectoryChanged(settings, key) {
@@ -1053,6 +1083,8 @@ export const Panel = GObject.registerClass({
         this._enabledPlugins = this._supportedPlugins.filter(name => {
             return !this._disabledPlugins.includes(name);
         });
+
+        this._updateAudioRows();
 
         if (key !== null)
             this._updatePlugins();

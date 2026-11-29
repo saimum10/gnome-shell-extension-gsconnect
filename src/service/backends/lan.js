@@ -78,6 +78,24 @@ export function _configureSocket(connection) {
 
 
 /**
+ * Turn off Nagle's algorithm on a payload socket. Streamed audio is written
+ * in small chunks, and with Nagle's algorithm they would sit in the send
+ * buffer waiting for an ACK, which adds latency.
+ *
+ * IPPROTO_TCP is 6 and TCP_NODELAY is 1 on both Linux and FreeBSD.
+ *
+ * @param {Gio.SocketConnection} connection - The connection to configure
+ */
+export function _setNoDelay(connection) {
+    try {
+        connection.socket.set_option(6, 1, 1); // TCP_NODELAY
+    } catch (e) {
+        debug(e, 'Configuring Socket (TCP_NODELAY)');
+    }
+}
+
+
+/**
  * Resolve a network interface name to its index, for use as an IPv6 scope id.
  *
  * GJS exposes no binding for if_nametoindex(), so this reads sysfs. Returns 0
@@ -943,7 +961,10 @@ export const Channel = GObject.registerClass({
 
         const client = new Gio.SocketClient({enable_proxy: false});
         const connection = await client.connect_async(address, cancellable)
-            .then(this._encryptClient.bind(this));
+            .then(connection => {
+                _setNoDelay(connection);
+                return this._encryptClient(connection);
+            });
 
         // Start the transfer
         const transferredSize = await target.splice_async(
@@ -951,6 +972,11 @@ export const Channel = GObject.registerClass({
             (Gio.OutputStreamSpliceFlags.CLOSE_SOURCE |
              Gio.OutputStreamSpliceFlags.CLOSE_TARGET),
             GLib.PRIORITY_DEFAULT, cancellable);
+
+        // A negative payloadSize means an endless stream of unknown length
+        // (eg. audio), so there is nothing to compare against
+        if (packet.payloadSize < 0)
+            return;
 
         // If we get less than expected, we've certainly got corruption
         if (transferredSize < packet.payloadSize) {
@@ -969,7 +995,26 @@ export const Channel = GObject.registerClass({
         }
     }
 
-    async upload(packet, source, size, cancellable = null) {
+    /**
+     * Send a packet with a payload and stream `source` to the device once it
+     * connects to the payload socket.
+     *
+     * @param {Core.Packet|object} packet - The packet announcing the payload
+     * @param {Gio.InputStream} source - The stream to send
+     * @param {number} size - The payload size, or -1 for an endless stream
+     * @param {Gio.Cancellable} [cancellable] - Cancels the whole transfer
+     * @param {object} [options] - Optional settings
+     * @param {number} [options.timeout] - Seconds to wait for the device to
+     *     connect (and finish the TLS handshake), 0 waits forever. When it
+     *     runs out, a `Gio.IOErrorEnum.TIMED_OUT` error is thrown.
+     * @param {Function} [options.onConnected] - Called once the device has
+     *     connected, right before the data starts to flow. It is not awaited
+     *     and its errors are only logged.
+     * @returns {Promise<void>} Resolves when the transfer is done
+     */
+    async upload(packet, source, size, cancellable = null, options = {}) {
+        const {timeout = 0, onConnected = null} = options;
+
         // Start listening on the first available port between 1739-1764
         const listener = new Gio.SocketListener();
         let port = TRANSFER_MIN;
@@ -989,19 +1034,79 @@ export const Channel = GObject.registerClass({
         }
 
         // Listen for the incoming connection
+        let rawConnection = null;
         const acceptConnection = listener.accept_async(cancellable)
-            .then(result => this._encryptServer(result[0]));
+            .then(result => {
+                rawConnection = result[0];
+                _setNoDelay(rawConnection);
+                return this._encryptServer(rawConnection);
+            });
 
-        // Create an upload request
-        packet.body.payloadHash = this.checksum;
-        packet.payloadSize = size;
-        packet.payloadTransferInfo = {port: port};
-        const requestUpload = this.sendPacket(new Core.Packet(packet),
-            cancellable);
+        // Give up if the device never connects. This also covers a stalled
+        // TLS handshake, which the accept's cancellable would not stop.
+        let timeoutId = 0;
+        let timeoutPromise = null;
 
-        // Request an upload stream, accept the connection and get the output
-        const [, connection] = await Promise.all([requestUpload,
-            acceptConnection]);
+        if (timeout > 0) {
+            timeoutPromise = new Promise((resolve, reject) => {
+                timeoutId = GLib.timeout_add_seconds(
+                    GLib.PRIORITY_DEFAULT,
+                    timeout,
+                    () => {
+                        timeoutId = 0;
+                        reject(new Gio.IOErrorEnum({
+                            code: Gio.IOErrorEnum.TIMED_OUT,
+                            message: 'Timed out waiting for the device',
+                        }));
+
+                        return GLib.SOURCE_REMOVE;
+                    }
+                );
+            });
+        }
+
+        let connection;
+
+        try {
+            // Create an upload request
+            packet.body.payloadHash = this.checksum;
+            packet.payloadSize = size;
+            packet.payloadTransferInfo = {port: port};
+            const requestUpload = this.sendPacket(new Core.Packet(packet),
+                cancellable);
+
+            // Request an upload stream, accept the connection and get the
+            // output
+            const waiting = Promise.all([requestUpload, acceptConnection]);
+
+            [, connection] = await (timeoutPromise !== null
+                ? Promise.race([waiting, timeoutPromise])
+                : waiting);
+        } catch (e) {
+            // Drop a half-open connection (eg. a stalled handshake)
+            if (rawConnection !== null)
+                rawConnection.close_async(GLib.PRIORITY_DEFAULT, null, null);
+
+            throw e;
+        } finally {
+            if (timeoutId > 0)
+                GLib.source_remove(timeoutId);
+
+            // Nobody else is going to connect: free the port, and stop a
+            // pending accept
+            listener.close();
+        }
+
+        // The device is connected, the caller can now react (eg. switch the
+        // audio output)
+        if (onConnected !== null) {
+            try {
+                Promise.resolve(onConnected())
+                    .catch(e => debug(e, this.device.name));
+            } catch (e) {
+                debug(e, this.device.name);
+            }
+        }
 
         // Start the transfer
         const transferredSize = await connection.output_stream.splice_async(
@@ -1010,7 +1115,8 @@ export const Channel = GObject.registerClass({
              Gio.OutputStreamSpliceFlags.CLOSE_TARGET),
             GLib.PRIORITY_DEFAULT, cancellable);
 
-        if (transferredSize !== size) {
+        // A negative size means an endless stream of unknown length
+        if (size >= 0 && transferredSize !== size) {
             throw new Gio.IOErrorEnum({
                 code: Gio.IOErrorEnum.PARTIAL_INPUT,
                 message: 'Transfer incomplete',
