@@ -3138,3 +3138,73 @@ index 0000000..a2c5104
 +        }
 +    }
 +}
+diff --git a/src/extension.js b/src/extension.js
+--- a/src/extension.js
++++ b/src/extension.js
+@@ -4,6 +4,7 @@
+ 
+ import Gio from 'gi://Gio';
+ import GObject from 'gi://GObject';
++import St from 'gi://St';
+ 
+ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+ import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
+@@ -104,6 +105,7 @@
+             Gio.SettingsBindFlags.INVERT_BOOLEAN
+         );
+         this.menu.addMenuItem(this.deviceSection);
++        this._makeDeviceSectionScrollable();
+ 
+         // Service Menu -> Separator
+         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+@@ -117,6 +119,50 @@
+         this._initService();
+     }
+ 
++    // Quick Settings submenus can't scroll by themselves, so anything below
++    // the bottom of the screen is cut off when several devices are connected
++    _makeDeviceSectionScrollable() {
++        this._deviceScroll = new St.ScrollView({
++            hscrollbar_policy: St.PolicyType.NEVER,
++            vscrollbar_policy: St.PolicyType.AUTOMATIC,
++        });
++
++        // Keep the section visible to PopupMenu, which otherwise hides the
++        // separator that follows it
++        this._deviceScroll._delegate = this.deviceSection;
++
++        const index = this.menu.box.get_children().indexOf(this.deviceSection.actor);
++        this.menu.box.remove_child(this.deviceSection.actor);
++        this._deviceScroll.child = this.deviceSection.actor;
++        this.menu.box.insert_child_at_index(this._deviceScroll, index);
++
++        // The limit must be set before the menu measures itself
++        const open = this.menu.open.bind(this.menu);
++        this.menu.open = animate => {
++            this._updateDeviceScrollHeight();
++            open(animate);
++        };
++    }
++
++    _updateDeviceScrollHeight() {
++        const monitor = Main.layoutManager.primaryIndex;
++        const workArea = Main.layoutManager.getWorkAreaForMonitor(monitor);
++        const scale = St.ThemeContext.get_for_stage(global.stage).scale_factor;
++
++        // Height of the header and footer around the device list
++        this._deviceScroll.style = null;
++        const [, menuHeight] = this.menu.box.get_preferred_height(-1);
++        const [, listHeight] = this._deviceScroll.get_preferred_height(-1);
++
++        const [, toggleY] = this.get_transformed_position();
++        const menuTop = toggleY + this.height;
++        const available = workArea.y + workArea.height - menuTop -
++            (menuHeight - listHeight) - (32 * scale);
++        const maxHeight = Math.max(200, Math.floor(available / scale));
++
++        this._deviceScroll.style = `max-height: ${maxHeight}px;`;
++    }
++
+     async _initService() {
+         try {
+             if (this.settings.get_boolean('enabled'))
